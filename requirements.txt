@@ -3,3 +3,4 @@ google-auth-oauthlib>=1.2,<2
 requests>=2.32,<3
 tzdata
 rich>=13.9,<16
+python-dateutil>=2.8

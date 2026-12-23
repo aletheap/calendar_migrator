@@ -1609,6 +1609,94 @@ class DiagnosticTests(unittest.TestCase):
             if p.is_file()
         }
 
+    def test_cancelled_profiles(self):
+        for event in (self.meeting, self.exception, self.trip, self.lunch):
+            self.log(event)
+        self.api.request.side_effect = [
+            {"id": self.owner},
+            {
+                "items": [
+                    dict(self.meeting, status="cancelled"),
+                    dict(
+                        id=self.exception["id"],
+                        status="cancelled",
+                        recurringEventId="hidden",
+                    ),
+                    dict(
+                        id=self.trip["id"],
+                        status="cancelled",
+                        description="secret-description",
+                    ),
+                    dict(id=self.lunch["id"], status="cancelled"),
+                ]
+            },
+        ]
+        self.invoke()
+        output = self.out.getvalue()
+        for key in ("summary", "start", "end", "description", "location", "recurrence"):
+            self.assertIn(key, self.api.request.call_args.kwargs["fields"])
+        for phrase in (
+            "cancelled or deleted (4)",
+            "Recurring series masters: 1",
+            "Edited occurrences: 1",
+            "Standalone events: 2",
+            "All-day: 1",
+            "Timed: 3",
+            "1  Title matches plan",
+            "1  Start and end match plan",
+            "1  Partial event details",
+            "1  Deletion marker only",
+            "1  Metadata only",
+            "1  Linked to a Google recurring series",
+        ):
+            self.assertIn(phrase, output)
+        for secret in ("hidden", "secret-description", "Dinner", self.owner, "2026"):
+            self.assertNotIn(secret, output)
+
+    def test_diagnostic_history(self):
+        zone = merge.ZoneInfo(TZ)
+
+        def check(event, date):
+            return merge.historical(event, merge.datetime.fromisoformat(date), zone)
+
+        self.assertFalse(check(self.meeting, "2026-12-01T00:00:00Z"))
+        self.assertTrue(check(self.meeting, "2027-01-01T00:00:00Z"))
+        self.assertFalse(check(self.trip, "2026-11-26T07:59:59Z"))
+        self.assertTrue(check(self.trip, "2026-11-26T08:00:00Z"))
+        self.assertFalse(
+            check(
+                dict(self.trip, recurrence=["RRULE:FREQ=YEARLY"]),
+                "2027-01-01T00:00:00Z",
+            )
+        )
+        series = dict(
+            self.trip,
+            recurrence=["RDATE;VALUE=DATE:20271123", "EXDATE;VALUE=DATE:20271123"],
+        )
+        self.assertTrue(check(series, "2027-01-01T00:00:00Z"))
+        self.assertIsNone(
+            check(
+                dict(self.trip, recurrence=["EXRULE:FREQ=DAILY"]),
+                "2027-01-01T00:00:00Z",
+            )
+        )
+
+    def test_tentative_orphan(self):
+        with patch("merge.sys.stdout", self.out):
+            merge.diagnostic_profile(
+                "test",
+                [(dict(self.exception, status="tentative"), None)],
+                set(),
+                merge.datetime(2030, 1, 1, tzinfo=merge.UTC),
+                merge.ZoneInfo(TZ),
+            )
+        for phrase in (
+            "Tentative: 1",
+            "Occurrences recovered without master: 1",
+            "Exclusively historical: yes",
+        ):
+            self.assertIn(phrase, self.out.getvalue())
+
     def test_live_readonly_with_lock_held(self):
         self.log(self.exception, run="previous")
         for e in [self.trip, self.lunch, self.meeting, self.meeting]:

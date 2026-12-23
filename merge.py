@@ -1219,12 +1219,15 @@ class Google:
 
 
 def inventory_items(api, path, *, include_deleted=False, **filters):
+    extra = (
+        ",summary,start,end,recurrence,location,description" if include_deleted else ""
+    )
     params = {
         **filters,
         "maxResults": 2500,
         "singleEvents": "false",
         "showDeleted": "true" if include_deleted else "false",
-        "fields": "nextPageToken,items(id,eventType,eventLabelId,colorId,status,extendedProperties,iCalUID,originalStartTime,recurringEventId,etag,attendees(email,responseStatus),organizer(email))",
+        "fields": f"nextPageToken,items(id,eventType,eventLabelId,colorId,status,extendedProperties,iCalUID,originalStartTime,recurringEventId,etag,attendees(email,responseStatus),organizer(email){extra})",
     }
     while True:
         data = api.request(path, **params)
@@ -1984,6 +1987,177 @@ def diagnostic_fields(expected, action, matches):
     return issues
 
 
+def diagnostic_time(value, zone):
+    if "date" in value:
+        return datetime.fromisoformat(value["date"]).replace(tzinfo=zone)
+    instant = datetime.fromisoformat(value["dateTime"].replace("Z", "+00:00"))
+    if instant.tzinfo is None:
+        return instant.replace(tzinfo=ZoneInfo(value["timeZone"]))
+    return instant.astimezone(
+        ZoneInfo(value["timeZone"]) if value.get("timeZone") else zone
+    )
+
+
+def historical(event, now, zone):
+    """True if all planned occurrences ended, False if any remain, else None."""
+    try:
+        start = diagnostic_time(event["start"], zone)
+        end = diagnostic_time(event["end"], zone)
+        lines = event.get("recurrence", [])
+        if not lines:
+            return end.astimezone(UTC) <= now
+        from dateutil.rrule import rrulestr
+
+        daily = "date" in event["start"]
+        origin = start.replace(tzinfo=None) if daily else start
+        duration = end - start if daily else end.astimezone(UTC) - start.astimezone(UTC)
+        rules = []
+        dates = {origin}
+        excluded = set()
+        for line in lines:
+            kind, value = line.split(":", 1)
+            if kind == "RRULE":
+                rules.append(rrulestr(line, dtstart=origin))
+            elif kind.split(";")[0] in ("EXDATE", "RDATE"):
+                target = excluded if kind.startswith("EXDATE") else dates
+                for token in value.split(","):
+                    if daily:
+                        target.add(datetime.strptime(token, "%Y%m%d"))
+                    else:
+                        target.add(
+                            datetime.strptime(token, "%Y%m%dT%H%M%SZ").replace(
+                                tzinfo=UTC
+                            )
+                        )
+            else:
+                return None  # EXRULE or an unsupported recurrence
+        for sequence in [dates, *rules]:
+            for index, when in enumerate(sequence):
+                if index >= 10000:
+                    return None
+                instant = when if daily else when.astimezone(UTC)
+                if instant in excluded:
+                    continue
+                finish = (
+                    (when + duration).replace(tzinfo=zone)
+                    if daily
+                    else instant + duration
+                )
+                if finish.astimezone(UTC) > now:
+                    return False
+        return True
+    except (ValueError, KeyError, TypeError, OverflowError):
+        return None
+
+
+def retained_details(expected, actual, zone):
+    """Report only fields present in the requested Google projection."""
+    title = bool(actual.get("summary"))
+    span = bool(actual.get("start") and actual.get("end"))
+    if title and span:
+        yield "Title and both endpoints returned"
+    elif any(
+        actual.get(k)
+        for k in (
+            "summary",
+            "start",
+            "end",
+            "recurrence",
+            "location",
+            "description",
+            "attendees",
+            "organizer",
+        )
+    ):
+        yield "Partial event details returned"
+    elif any(
+        actual.get(k)
+        for k in (
+            "iCalUID",
+            "extendedProperties",
+            "originalStartTime",
+            "recurringEventId",
+            "colorId",
+            "eventLabelId",
+        )
+    ):
+        yield "Metadata only"
+    else:
+        yield "Deletion marker only"
+    if actual.get("recurringEventId"):
+        yield "Linked to a Google recurring series"
+    if title and actual["summary"] == expected["summary"]:
+        yield "Title matches plan"
+    if span:
+        try:
+            if all(
+                ("date" in actual[k]) == ("date" in expected[k])
+                and diagnostic_time(actual[k], zone).astimezone(UTC)
+                == diagnostic_time(expected[k], zone).astimezone(UTC)
+                for k in ("start", "end")
+            ):
+                yield "Start and end match plan"
+        except (ValueError, KeyError, TypeError, OverflowError):
+            pass
+
+
+def diagnostic_profile(label, records, masters, now, zone):
+    counts = Counter()
+    details = Counter()
+    for event, actual in records:
+        source, uid, occurrence_id = source_key(event["extendedProperties"]["private"])
+        if occurrence_id != "master":
+            kind = (
+                "Edited occurrences"
+                if (source, uid) in masters
+                else "Occurrences recovered without master"
+            )
+        else:
+            kind = (
+                "Recurring series masters"
+                if event.get("recurrence")
+                else "Standalone events"
+            )
+        counts[kind] += 1
+        counts[
+            "Tentative" if event.get("status") == "tentative" else "Not tentative"
+        ] += 1
+        counts["All-day" if "date" in event["start"] else "Timed"] += 1
+        timing = {
+            True: "Ended",
+            False: "Ongoing or future",
+            None: "Timing undetermined",
+        }
+        counts[timing[historical(event, now, zone)]] += 1
+        if actual is not None:
+            details.update(retained_details(event, actual, zone))
+    print(f"Source profile — {label} ({len(records)})")
+    for group in [
+        (
+            "Standalone events",
+            "Recurring series masters",
+            "Edited occurrences",
+            "Occurrences recovered without master",
+        ),
+        ("Tentative", "Not tentative"),
+        ("All-day", "Timed"),
+        ("Ended", "Ongoing or future", "Timing undetermined"),
+    ]:
+        print("  " + " · ".join(f"{key}: {counts[key]}" for key in group))
+    answer = (
+        "no"
+        if counts["Ongoing or future"]
+        else "undetermined"
+        if counts["Timing undetermined"]
+        else "yes"
+    )
+    print(f"  Exclusively historical: {answer}")
+    if details:
+        print("Google fields on cancelled records (counts can overlap)")
+        for key, n in sorted(details.items()):
+            print(f"{n:6}  {key}")
+
+
 def diagnose(args):
     failures = diagnostic_failures(args.unresolved)
     scope = (
@@ -2046,6 +2220,14 @@ def diagnose(args):
 
     counts = Counter()
     kinds = Counter()
+    profiles = defaultdict(list)
+    masters = {
+        key[:2]
+        for row in rows
+        for event in row["events"]
+        if (key := source_key(event["extendedProperties"]["private"]))[2] == "master"
+    }
+    now = datetime.now(UTC)
     ok = 0
     for eid, (expected, operation) in selected.items():
         issues = diagnostic_fields(expected, operation, matches[eid])
@@ -2053,6 +2235,12 @@ def diagnose(args):
             ok += 1
             continue
         counts.update(issues)
+        if "Cancelled or deleted" in issues:
+            profiles["cancelled or deleted"].append(
+                (expected, next(iter(matches[eid].values())))
+            )
+        else:
+            profiles["other unresolved"].append((expected, None))
         if operation in ("preserve", "recolor"):
             kinds["Existing primary events"] += 1
         elif expected.get("iCalUID"):
@@ -2067,6 +2255,8 @@ def diagnose(args):
         print("Findings by field (one record can have several)")
         for label, n in sorted(counts.items(), key=lambda pair: (-pair[1], pair[0])):
             print(f"{n:6}  {label}")
+    for label, records in sorted(profiles.items()):
+        diagnostic_profile(label, records, masters, now, ZoneInfo(args.tz))
     print("Read-only check finished. No changes made.")
 
 
