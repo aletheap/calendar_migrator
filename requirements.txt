@@ -2,3 +2,4 @@ icalendar>=7.1,<8
 google-auth-oauthlib>=1.2,<2
 requests>=2.32,<3
 tzdata
+rich>=13.9,<16

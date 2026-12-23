@@ -155,7 +155,17 @@ Before confirming an import, check the three counts for the selected records.
 
 The importer lists preserved Gmail events and existing copies needing review separately. Unresolved matches and reviewed exclusions are outside these counts. Sample shows only the selected sample. Audit and verify show the work remaining for an apply run and make no changes to Google.
 
-The terminal bar counts pending writes attempted during this run. ETA uses elapsed time per attempted write and excludes sign-in, inventory and final verification. Redirected output prints every 100 attempts. The errors count is provisional.
+### Live dashboard
+
+Run `python -m pip install -r requirements.txt` in the active virtual environment after updating. The Rich dashboard appears automatically during interactive sample and apply writes. Use `--plain` to keep the compact progress bar. If either output stream is redirected, the terminal is in dumb mode, or Rich is unavailable, the importer falls back to plain progress. Changing the display does not change the migration plan.
+
+- **Latest successes** shows up to 12 recent confirmations, newest first. Each row shows the source filename and scheduled start, including the event time zone or an all-day label. On wider screens it also distinguishes imported copies from recolors and previously applied changes confirmed on recheck. A recurring series shows its start. The feed omits titles, guests and failed attempts. The feed itself is transient, but filenames and dates are private. The standard preview and review prompts may still print private information.
+- **Sources** shows attempted versus planned writes per file with a ! count for provisional errors. Taller terminals fit more sources. In smaller windows active sources take priority.
+- **Speed** compares attempts per minute over the last 60 seconds with the average since writes started. The chart shows up to five minutes of throughput in ten-second buckets, newest on the right. ETA and projected local finish time use average speed and include any remaining shared rate-limit pause. They exclude final verification.
+- **Workers** shows active, waiting and idle workers, current minimum request spacing, and any long waits. The display refreshes even while workers are in cooldown.
+- **Transient** counts retryable problems, including rate limits and conditional write conflicts. **Recovered events** counts distinct successful writes that encountered one or more of those problems. **Write errors** are provisional. Check the final unresolved count after verification, which also checks previously imported events.
+
+Plain progress counts attempts and uses the average speed for ETA. Redirected progress prints every 100 attempts and at the start and finish.
 
 Individual event API rejections, recolor failures and verification mismatches are recorded locally while other events continue. Account, quota, network, service, shared label and input errors can still stop the run. These files contain private calendar details. Do not upload them.
 

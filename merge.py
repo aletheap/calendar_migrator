@@ -17,7 +17,7 @@ import time
 import uuid
 from collections import Counter, defaultdict, deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -805,13 +805,21 @@ class RequestGate:
     def __init__(self):
         self.lock = threading.Lock()
         self.stopped = threading.Event()
+        self.dashboard = None
         self.next_start = self.pause_until = 0.0
         self.interval = MIN_INTERVAL
         self.successes = 0
 
     def sleep(self, delay):
-        if self.stopped.wait(delay):
-            raise SystemFailure("Import stopped.")
+        display = self.dashboard
+        if display:
+            display.wait(delay)
+        try:
+            if self.stopped.wait(delay):
+                raise SystemFailure("Import stopped.")
+        finally:
+            if display:
+                display.wait(None)
 
     def acquire(self):
         while True:
@@ -884,7 +892,11 @@ def refresh_after_conflict(api, path, attempt, exc):
     if isinstance(exc, UncertainWrite):
         backoff(attempt, str(exc), "checking the write", exc.retry_after, api.gate)
     else:
-        time.sleep(0.4 * (attempt + 1))
+        delay = 0.4 * (attempt + 1)
+        if isinstance(api.gate, RequestGate):
+            api.gate.sleep(delay)
+        else:
+            time.sleep(delay)
     return api.request(path)
 
 
@@ -1038,6 +1050,8 @@ class Google:
                     timeout=60,
                 )
                 if res.status_code == 412 and method == "PATCH" and etag:
+                    if self.gate and self.gate.dashboard:
+                        self.gate.dashboard.retry()
                     raise StaleVersion("Google HTTP 412 on conditional patch")
                 if 200 <= res.status_code < 300:
                     result = res.json()
@@ -1083,6 +1097,8 @@ class Google:
                 else:
                     self._raise_error(res, method, path)
 
+            if self.gate and self.gate.dashboard:
+                self.gate.dashboard.retry(limited)
             wait = retry_after_seconds(res)
             if limited and self.gate:
                 pause = (
@@ -1475,6 +1491,7 @@ def upload(
     include_owner=False,
     review_new=None,
     threads=DEFAULT_THREADS,
+    plain=False,
 ):
     if threads < 1:
         raise ValueError("Thread count must be positive.")
@@ -1580,7 +1597,9 @@ def upload(
             "backgroundColor", ""
         ).upper() or actual.get("name") != label.get("name"):
             raise ValueError("Google did not return the expected labels.")
-    run_events(api, events_path, existing, target, actions, mode, pending, threads)
+    run_events(
+        api, events_path, existing, target, actions, mode, pending, threads, plain=plain
+    )
 
 
 class SystemFailure(RuntimeError):
@@ -1668,8 +1687,13 @@ def write_pending(api, path, existing, actions, pending, threads, complete):
         with init_lock:
             local.api = sessions.enter_context(api.worker())
 
+    display = api.gate.dashboard if api.gate else None
+    if display:
+        display.workers = workers
+
     def write(event):
-        return write_event(local.api, path, existing, event, *actions[event["id"]])
+        with display.worker(event) if display else nullcontext():
+            return write_event(local.api, path, existing, event, *actions[event["id"]])
 
     # Only the coordinator updates the reports, error journal and progress.
     # Never enqueue the entire import: a fatal error must stop further writes.
@@ -1698,7 +1722,24 @@ def write_pending(api, path, existing, actions, pending, threads, complete):
             raise
 
 
-def run_events(api, events_path, existing, target, actions, mode, pending, threads):
+def live_dashboard(pending, threads, gate, plain):
+    if plain or gate is None or not sys.stderr.isatty() or not sys.stdout.isatty():
+        return None
+    try:
+        from rich.console import Console
+        from migration_dashboard import Dashboard
+    except ImportError:
+        status("Using plain progress. Install requirements.txt for the live dashboard.")
+        return None
+    console = Console(stderr=True, markup=False, highlight=False, emoji=False)
+    if console.is_dumb_terminal:
+        return None
+    return Dashboard(pending, min(threads, len(pending)), gate, console)
+
+
+def run_events(
+    api, events_path, existing, target, actions, mode, pending, threads, *, plain=False
+):
     if mode == "verify":
         pending = []
     added = recolored = 0
@@ -1718,13 +1759,16 @@ def run_events(api, events_path, existing, target, actions, mode, pending, threa
             "Progress counts pending writes only. Final verification follows.",
             flush=True,
         )
-        progress = Progress(len(pending))
-        progress.show(0, 0)
+        display = live_dashboard(pending, threads, api.gate, plain)
+        if not display:
+            progress = Progress(len(pending))
+            progress.show(0, 0)
         finished = 0
 
         def complete(event, future):
             nonlocal added, recolored, finished
             action, _ = actions[event["id"]]
+            changed = False
             try:
                 changed = future.result()
             except SystemFailure:
@@ -1737,9 +1781,20 @@ def run_events(api, events_path, existing, target, actions, mode, pending, threa
                 else:
                     added += 1
             finished += 1
-            progress.show(finished, len(errors))
+            if display:
+                display.complete(event, action, event["id"] not in errors, changed)
+            else:
+                progress.show(finished, len(errors))
 
-        write_pending(api, events_path, existing, actions, pending, threads, complete)
+        with display.live() if display else nullcontext():
+            write_pending(
+                api, events_path, existing, actions, pending, threads, complete
+            )
+        if display:
+            print(
+                f"Transient errors {display.transient} (rate limits {display.limits}). Recovered events {display.recovered}. Provisional write errors {len(errors)}."
+            )
+    write_errors = set(errors)
     print(f"Verifying {len(target)} selected records against Google...", flush=True)
     final = inventory(api, events_path) if pending else existing
     for event in target:
@@ -1769,6 +1824,10 @@ def run_events(api, events_path, existing, target, actions, mode, pending, threa
             errors.pop(event["id"], None)
     report = Path("sample-failures.json" if mode == "sample" else "failed-events.json")
     save(report, list(errors.values()))
+    if write_errors:
+        print(
+            f"Write errors cleared by verification: {len(write_errors - errors.keys())} of {len(write_errors)}."
+        )
     print(
         f"Added {added}, recolored {recolored}. Verified {len(target) - len(errors)}/{len(target)} including unchanged Gmail events. Unresolved: {len(errors)}."
     )
@@ -1828,6 +1887,11 @@ def migrate():
         default=DEFAULT_THREADS,
         metavar="N",
         help="Maximum concurrent event writes (default %(default)s, use 1 for serial writes)",
+    )
+    p.add_argument(
+        "--plain",
+        action="store_true",
+        help="Use compact progress without the live source and event feed",
     )
     source = p.add_mutually_exclusive_group()
     source.add_argument(
@@ -1909,6 +1973,7 @@ def migrate():
         args.primary_source,
         args.mode,
         threads=args.threads,
+        plain=args.plain,
         confirm=confirm,
         skip_reviewed=args.skip_reviewed,
         include_owner=args.include_owner,
