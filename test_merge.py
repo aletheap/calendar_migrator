@@ -415,6 +415,26 @@ class Tests(unittest.TestCase):
         )
         self.assertFalse(api.writes)
 
+    def test_verification_sources_on_resume_and_sample(self):
+        rows = self.rows()
+        rows.append(dict(rows[0], file="No eligible records.ics", events=[]))
+        api = Fake()
+        for mode, count in [("sample", 1), ("apply", 2), ("verify", 2)]:
+            api.writes.clear()
+            with (
+                patch("merge.sys.stdout", new_callable=io.StringIO) as output,
+                patch("merge.time.sleep"),
+            ):
+                merge.upload(api, rows, TZ, None, mode, include_owner=True, plain=True)
+            summary = output.getvalue().split("Verification by source · 3 files")[-1]
+            self.assertIn("Checked  Verified  Unresolved  Source file", summary)
+            self.assertRegex(summary, rf"{count} +{count} +0  a\.ics")
+            self.assertRegex(summary, rf"{count} +{count} +0  b\.ics")
+            self.assertRegex(summary, r"0 +0 +0  No eligible records\.ics")
+            self.assertNotIn("Dinner", summary)
+            if mode == "verify":
+                self.assertFalse(api.writes)
+
     def test_verify_reports_missing_writes_without_executing_them(self):
         rows = self.rows()
         api = Fake()
@@ -431,6 +451,8 @@ class Tests(unittest.TestCase):
         self.assertIn(
             "Remaining writes: 4 (new events: 4, recolors: 0)", log.getvalue()
         )
+        self.assertRegex(log.getvalue(), r"2 +0 +2  a\.ics")
+        self.assertRegex(log.getvalue(), r"2 +0 +2  b\.ics")
         self.assertFalse(api.writes)
 
     def test_overlap_blocks_writes(self):

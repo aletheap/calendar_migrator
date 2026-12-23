@@ -161,6 +161,10 @@ Before confirming an import, check the three counts for the selected records.
 
 The importer lists preserved Gmail events and existing copies needing review separately. Unresolved matches and reviewed exclusions are outside these counts. Sample shows only the selected sample. Audit and verify show the work remaining for an apply run and make no changes to Google.
 
+### Verification by source
+
+After verification, `sample`, `apply` and `verify` leave a table in the terminal listing every export, even with plain progress or zero pending writes. **Checked** counts the records selected for verification, including previously imported copies and unchanged primary events. **Verified** counts those that passed. **Unresolved** counts the remaining failures. A zero in Checked means the file had no selected records. Reviewed exclusions and empty series are outside these counts. A series master counts once and separately imported edits count individually. Run `verify` with your original migration settings to see the table again without writing to Google.
+
 ### Live dashboard
 
 Run `python -m pip install -r requirements.txt` in the active virtual environment after updating. The Rich dashboard appears automatically during interactive sample and apply writes. Use `--plain` to keep the compact progress bar. If either output stream is redirected, the terminal is in dumb mode, or Rich is unavailable, the importer falls back to plain progress. Changing the display does not change the migration plan.

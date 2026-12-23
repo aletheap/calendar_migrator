@@ -1798,6 +1798,23 @@ def live_dashboard(pending, threads, gate, plain, source_files=()):
     return Dashboard(pending, min(threads, len(pending)), gate, console, source_files)
 
 
+def print_verification_sources(source_files, target, errors):
+    checked = Counter(dict.fromkeys(source_files, 0))
+    unresolved = Counter()
+    for event in target:
+        name = event["extendedProperties"]["private"]["appleSource"]
+        checked[name] += 1
+        if event["id"] in errors:
+            unresolved[name] += 1
+
+    print(f"Verification by source · {len(checked)} files")
+    print(" Checked  Verified  Unresolved  Source file")
+    for name, count in checked.items():
+        failed = unresolved[name]
+        label = "".join(c if c.isprintable() else " " for c in name)
+        print(f"{count:8,}  {count - failed:8,}  {failed:10,}  {label}")
+
+
 def run_events(
     api,
     events_path,
@@ -1899,6 +1916,7 @@ def run_events(
         print(
             f"Write errors cleared by verification: {len(write_errors - errors.keys())} of {len(write_errors)}."
         )
+    print_verification_sources(source_files, target, errors)
     print(
         f"Added {added}, recolored {recolored}. Verified {len(target) - len(errors)}/{len(target)} including unchanged Gmail events. Unresolved: {len(errors)}."
     )
