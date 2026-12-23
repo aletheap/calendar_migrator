@@ -783,6 +783,7 @@ class UncertainWrite(RuntimeError):
 
 
 MAX_RETRIES = 7
+COOLDOWN_SECONDS = 15 * 60
 
 
 def retry_after_seconds(response):
@@ -801,7 +802,7 @@ def retry_after_seconds(response):
 
 
 def backoff(attempt, reason, action, retry_after=0):
-    delay = max(min(2**attempt, 64) + random.random(), retry_after)
+    delay = max(2 ** min(attempt, 6) + random.random(), retry_after)
     print(
         f"\n{reason}. Waiting {delay:.1f}s before {action}.",
         file=sys.stderr,
@@ -921,6 +922,8 @@ def update_labels(api, path, cal, rows):
 
 
 class Google:
+    cooldowns = 0
+
     def __init__(self):
         from google.auth.transport.requests import AuthorizedSession
         from google_auth_oauthlib.flow import InstalledAppFlow
@@ -935,9 +938,12 @@ class Google:
 
     def request(self, path="", body=None, *, method=None, etag=None, **params):
         import requests
+        from google.auth.exceptions import TransportError
 
         method = method or ("POST" if body is not None else "GET")
-        for attempt in range(MAX_RETRIES + 1):
+        # Each request has its own budget. A read checking a timed-out POST
+        # must resume that read, without replaying the outer POST.
+        for attempt in range(MAX_RETRIES + self.cooldowns + 1):
             res = None
             uncertain = False
             try:
@@ -960,6 +966,14 @@ class Google:
             except requests.ConnectTimeout:
                 # The connection was never established, so even an import can retry.
                 reason = "Connection timed out"
+            except TransportError as exc:
+                # The access token may need refreshing after a long outage.
+                cause = exc.__cause__
+                if isinstance(cause, requests.exceptions.SSLError) or not isinstance(
+                    cause, (requests.ConnectionError, requests.Timeout)
+                ):
+                    raise
+                reason = "Network error during Google credential refresh"
             except (
                 requests.Timeout,
                 requests.ConnectionError,
@@ -1000,9 +1014,20 @@ class Google:
                 except MissingResource:
                     # Retry only with the original deterministic event ID.
                     pass
-            if attempt == MAX_RETRIES:
-                raise SystemFailure(f"{reason}. Retry limit reached for {method}.")
-            if not uncertain:
+            if attempt >= MAX_RETRIES:
+                used = attempt - MAX_RETRIES
+                if used == self.cooldowns:
+                    raise SystemFailure(f"{reason}. Retry limit reached for {method}.")
+                delay = max(COOLDOWN_SECONDS, wait)
+                print(
+                    f"\n{reason}. {method} cooldown {used + 1}/{self.cooldowns}. "
+                    f"Retrying automatically in {delay / 60:.1f} minutes. "
+                    "Press Ctrl-C to stop.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                time.sleep(delay)
+            elif not uncertain:
                 backoff(
                     attempt, reason, f"{method} retry {attempt + 1}/{MAX_RETRIES}", wait
                 )
@@ -1608,6 +1633,13 @@ def migrate():
         help="IANA time zone for floating times; destination settings are unchanged",
     )
     p.add_argument("--folder", type=Path, default=Path("exports"))
+    p.add_argument(
+        "--cooldowns",
+        type=int,
+        default=0,
+        metavar="N",
+        help="Allow N extra retries per request, 15 minutes apart, after short retries run out (default 0)",
+    )
     source = p.add_mutually_exclusive_group()
     source.add_argument(
         "--primary-source", help="Filename of export of destination primary calendar"
@@ -1633,6 +1665,8 @@ def migrate():
         help="Review additional absent primary records on a resumed apply --skip-reviewed",
     )
     args = p.parse_args()
+    if args.cooldowns < 0:
+        p.error("--cooldowns must be nonnegative")
     if args.review_new and (args.mode != "apply" or not args.skip_reviewed):
         p.error("--review-new requires apply --skip-reviewed")
     rows, notes, problems = plan(args.folder, args.tz)
@@ -1675,8 +1709,10 @@ def migrate():
             == "IMPORT"
         )
 
+    api = Google()
+    api.cooldowns = args.cooldowns
     upload(
-        Google(),
+        api,
         rows,
         args.tz,
         args.primary_source,

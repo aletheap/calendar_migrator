@@ -1080,3 +1080,105 @@ class RecoveryTests(unittest.TestCase):
         self.assertNotIsInstance(ctx.exception, merge.SystemFailure)
         self.assertEqual(self.methods(), ["POST", "GET", "GET", "GET"])
         self.assertEqual(self.delays(), [1.25, 2.25, 4.25])
+
+    def test_cooldown_after_lost_insert_retries_only_lookup(self):
+        self.api.cooldowns = 2
+        event = {"id": "stable"}
+        self.send.side_effect = [
+            requests.ReadTimeout(),
+            *[requests.ConnectionError() for _ in range(9)],
+            reply(data=event),
+        ]
+        self.assertEqual(self.api.request("/cal/events", body=event), event)
+        self.assertEqual(self.methods(), ["POST"] + ["GET"] * 10)
+        calls = self.send.call_args_list[1:]
+        self.assertEqual(calls, [calls[0]] * 10)
+        self.assertTrue(calls[0].args[1].endswith("/cal/events/stable"))
+        self.assertEqual(self.delays()[-3:], [64.25, 900, 900])
+        self.assertIn("GET cooldown 2/2", str(self.stderr.mock_calls))
+        self.assertNotIn("stable", str(self.stderr.mock_calls))
+
+    def test_cooldown_during_meeting_lookup(self):
+        self.api.cooldowns = 1
+        body = {"iCalUID": "uid"}
+        copy = dict(body, id="assigned")
+        self.send.side_effect = [
+            requests.ReadTimeout(),
+            *[reply(503) for _ in range(8)],
+            reply(data={"items": [copy]}),
+        ]
+        self.assertEqual(self.api.request("/cal/events/import", body=body), copy)
+        self.assertEqual(self.methods(), ["POST"] + ["GET"] * 9)
+        self.assertEqual(self.delays()[-1], 900)
+
+    def test_cooldown_respects_retry_after_and_resets_per_request(self):
+        self.api.cooldowns = 1
+        for _ in range(2):
+            self.send.side_effect = [reply(429)] * 7 + [
+                reply(429, retry_after="1200"),
+                reply(data={"id": "ok"}),
+            ]
+            self.assertEqual(
+                self.api.request("/cal/events/import", body={"iCalUID": "uid"}),
+                {"id": "ok"},
+            )
+        self.assertEqual(self.delays().count(1200), 2)
+        self.assertEqual(self.send.call_args_list, [self.send.call_args] * 18)
+
+    def test_cooldowns_exhausted(self):
+        self.api.cooldowns = 2
+        self.send.side_effect = requests.ConnectionError()
+        with self.assertRaisesRegex(merge.SystemFailure, "Retry limit reached for GET"):
+            self.api.request("/cal/events")
+        self.assertEqual(self.send.call_count, 10)
+        self.assertEqual(self.delays()[-3:], [64.25, 900, 900])
+
+    def test_permanent_failure_during_cooldown(self):
+        self.api.cooldowns = 32
+        self.send.side_effect = [reply(429)] * 8 + [reply(401)]
+        with self.assertRaisesRegex(merge.SystemFailure, "401"):
+            self.api.request("/primary")
+        self.assertEqual(self.delays().count(900), 1)
+
+    def test_refresh_transport_outage_during_cooldown(self):
+        from google.auth.exceptions import TransportError
+
+        self.api.cooldowns = 2
+        failure = TransportError("refresh failed")
+        failure.__cause__ = requests.ConnectionError()
+        self.send.side_effect = [reply(503)] * 8 + [failure, reply(data={"id": "ok"})]
+        self.assertEqual(self.api.request("/primary"), {"id": "ok"})
+        self.assertEqual(self.delays()[-2:], [900, 900])
+        failure.__cause__ = requests.exceptions.SSLError()
+        self.send.side_effect = failure
+        with self.assertRaises(TransportError):
+            self.api.request("/primary")
+        self.assertEqual(self.send.call_count, 11)
+
+    def test_cli_cooldowns(self):
+        argv = [
+            "merge.py",
+            "apply",
+            "--tz",
+            TZ,
+            "--primary-source",
+            "a.ics",
+            "--skip-reviewed",
+            "--include-owner",
+            "--review-new",
+            "--cooldowns",
+            "32",
+        ]
+        with (
+            patch.object(merge.sys, "argv", argv),
+            patch("merge.plan", return_value=([], {}, [])),
+            patch("merge.preview"),
+            patch("merge.Google") as google,
+            patch("merge.upload") as upload,
+        ):
+            merge.migrate()
+            self.assertEqual(upload.call_args.args[0].cooldowns, 32)
+            argv[-1] = "-1"
+            with self.assertRaises(SystemExit):
+                merge.migrate()
+            google.assert_called_once()

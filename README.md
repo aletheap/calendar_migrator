@@ -109,7 +109,11 @@ Start in a fresh directory. Copy your exports and (if applicable) colors.json an
 
 ### Network timeouts and rate limits
 
-Calendar reads and writes retry explicit rate limits (HTTP 429 and HTTP 403 with `rateLimitExceeded`, `userRateLimitExceeded` or `quotaExceeded`). The importer waits 1, 2, 4, 8, 16, 32 and 64 seconds plus up to a second of random jitter per retry. A longer Google `Retry-After` takes precedence. The terminal shows the reason and delay without event details. Retry waits count toward elapsed time and ETA. Reads also retry connection errors, timeouts and transient server failures. Persistent rate limits or read failures stop the run after seven retries. Authentication and permission failures do not use this backoff.
+Calendar reads and writes retry explicit rate limits (HTTP 429 and HTTP 403 with `rateLimitExceeded`, `userRateLimitExceeded` or `quotaExceeded`). The importer waits 1, 2, 4, 8, 16, 32 and 64 seconds plus up to a second of random jitter per retry. A longer Google `Retry-After` takes precedence. The terminal shows the reason and delay without event details. Retry waits count toward elapsed time and ETA. Reads also retry connection errors, timeouts and transient server failures. By default, persistent rate limits or read failures stop the run after seven retries. Authentication and permission rejections do not use this backoff.
+
+For unattended runs, add `--cooldowns 32` to your usual command. After the seven short retries, each affected request gets up to 32 more attempts, spaced 15 minutes apart. This allows eight hours of additional waiting per request, plus any longer delays Google requests. The limit resets for each new request. You can choose a smaller number or use `--cooldowns 0` for the default behavior. This setting can change between runs without changing the saved plan.
+
+During a cooldown the importer pauses on the current operation and prints the wait time. If a lookup after a timed-out write loses connectivity, the same lookup resumes when the wait ends. Press Ctrl-C to stop early. Exhausting all attempts stops the run and leaves the migration resumable. Run `python merge.py errors` to see counts of individual event failures. A network outage that stops the whole run is reported in the terminal separately.
 
 If a connection times out before it opens, the importer can retry directly. When a write may have reached Google, it waits and checks the destination first.
 
