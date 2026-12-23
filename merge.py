@@ -1516,6 +1516,27 @@ def plan_identity(rows, tz, primary_source, skip_reviewed):
     return fingerprint, reviewed
 
 
+EMPTY_SERIES = "Empty recurring series — safely skipped"
+
+
+def eligible_rows(rows, tz, reviewed=None, approved=None):
+    # Preserve the original rows for plan_identity and the exact match checks
+    # for previously reviewed exclusions. Never filter detached edits by UID.
+    protected = {item["record"] for item in reviewed or []} | set(approved or {})
+    zone = ZoneInfo(tz)
+    result = []
+    skipped = 0
+    for row in rows:
+        events = []
+        for event in row["events"]:
+            if event["id"] not in protected and empty_series(event, zone):
+                skipped += 1
+            else:
+                events.append(event)
+        result.append(dict(row, events=events))
+    return result, skipped
+
+
 def upload(
     api,
     rows,
@@ -1557,6 +1578,8 @@ def upload(
         raise ValueError("No destination to verify")
     path = "/" + quote(calendar_id, safe="")
     events_path = path + "/events"
+    rows, skipped = eligible_rows(rows, tz, reviewed, approved)
+    print(f"{EMPTY_SERIES}: {skipped}")
     existing = inventory(api, events_path)
     print(f"Primary calendar: {cal.get('summary', '')} ({calendar_id})")
     actions = prepare_actions(
@@ -1578,9 +1601,10 @@ def upload(
         summarize_writes(target, actions, existing, mode)
         print("Read-only audit finished. No Google changes made.")
         return
-    if not target:
+    if not target and not skipped:
         raise ValueError("No eligible records. No Google changes made.")
-    merged = merged_labels(cal, rows)
+    rows = [row for row in rows if row["events"]]
+    merged = merged_labels(cal, rows) if target else []
     owner_count = sum(
         actions[e["id"]][0] == "insert" and missing_owner(e, calendar_id)
         for e in target
@@ -1614,8 +1638,9 @@ def upload(
         if approved:
             state["additional_exclusions"] = approved
         save(STATE, state)
-        merged = update_labels(api, path, cal, rows)
-        cal = api.request(path)
+        if target:
+            merged = update_labels(api, path, cal, rows)
+            cal = api.request(path)
     remote = {l["id"]: l for l in cal.get("labelProperties", {}).get("eventLabels", [])}
     for label in merged:
         actual = remote.get(label["id"], {})
@@ -1999,13 +2024,29 @@ def diagnostic_time(value, zone):
 
 
 def historical(event, now, zone):
-    """True if all planned occurrences ended, False if any remain, else None."""
+    """True if all occurrences ended, False if any remain, else None."""
+    return recurrence_exhausted(event, zone, cutoff=now)
+
+
+def empty_series(event, zone):
+    # DTSTART always participates in the planned series. Without an explicit
+    # exclusion it survives, even if the rule generates no further dates.
+    if not any(
+        line.startswith(("EXDATE:", "EXDATE;")) for line in event.get("recurrence", ())
+    ):
+        return False
+    return recurrence_exhausted(event, zone, cutoff=None) is True
+
+
+def recurrence_exhausted(event, zone, *, cutoff):
+    """With no cutoff, even one non-excluded occurrence disproves emptiness."""
+
     try:
         start = diagnostic_time(event["start"], zone)
         end = diagnostic_time(event["end"], zone)
         lines = event.get("recurrence", [])
         if not lines:
-            return end.astimezone(UTC) <= now
+            return cutoff is not None and end.astimezone(UTC) <= cutoff
         from dateutil.rrule import rrulestr
 
         daily = "date" in event["start"]
@@ -2017,6 +2058,8 @@ def historical(event, now, zone):
         for line in lines:
             kind, value = line.split(":", 1)
             if kind == "RRULE":
+                if re.search(r"(?:^|;)(?:INTERVAL|COUNT)=(?:0+|-[0-9]+)(?:;|$)", value):
+                    return None
                 rules.append(rrulestr(line, dtstart=origin))
             elif kind.split(";")[0] in ("EXDATE", "RDATE"):
                 target = excluded if kind.startswith("EXDATE") else dates
@@ -2038,12 +2081,14 @@ def historical(event, now, zone):
                 instant = when if daily else when.astimezone(UTC)
                 if instant in excluded:
                     continue
+                if cutoff is None:
+                    return False
                 finish = (
                     (when + duration).replace(tzinfo=zone)
                     if daily
                     else instant + duration
                 )
-                if finish.astimezone(UTC) > now:
+                if finish.astimezone(UTC) > cutoff:
                     return False
         return True
     except (ValueError, KeyError, TypeError, OverflowError):
@@ -2202,6 +2247,18 @@ def diagnose(args):
         raise DiagnosticError(
             "The selected report includes records outside this migration plan."
         )
+
+    zone = ZoneInfo(args.tz)
+    active = {
+        eid: pair for eid, pair in selected.items() if not empty_series(pair[0], zone)
+    }
+    if len(active) != len(selected):
+        print(f"{EMPTY_SERIES}: {len(selected) - len(active)}")
+        selected = active
+        if not selected:
+            print("Still unresolved: 0")
+            print("Only empty series in this report. No Google connection.")
+            return
 
     print(
         "Choose the original Google account in the browser for read-only access.",
@@ -2380,7 +2437,10 @@ def migrate():
     if args.review_new and (args.mode != "apply" or not args.skip_reviewed):
         p.error("--review-new requires apply --skip-reviewed")
     rows, notes, problems = plan(args.folder, args.tz)
-    preview(rows, notes, problems, args.tz)
+    preview_rows, skipped = eligible_rows(rows, args.tz)
+    if skipped:
+        notes["Empty recurring series omitted from preview"] = skipped
+    preview(preview_rows, notes, problems, args.tz)
     if problems:
         raise SystemExit(2)
     if args.mode == "preview":

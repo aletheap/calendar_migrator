@@ -45,6 +45,12 @@ Guests and organizers without usable email addresses appear at the end of the co
 
 No manual edits are needed. Optional overrides in participant-review.json still work. A confirmed email address restores normal guest or organizer handling. LOCAL_ONLY keeps the entry off Google entirely. Keep this file private and leave it unchanged after sampling.
 
+### Empty recurring series
+
+When every date in a series is excluded, the importer reports **Empty recurring series — safely skipped**. The check includes the original start, recurrence rules, extra dates and exclusions. Even one remaining appointment, including a past appointment, keeps the series eligible. Unsupported rules or inconclusive scans stay eligible. Edited occurrences continue through import and verification independently.
+
+The original plan fingerprint and reviewed exclusions remain valid. Empty masters require no Google write or verification. Existing Google records are left untouched. After an older import finishes, run `verify` with the same source, time zone and exclusion settings to refresh `failed-events.json`. Historical error logs remain intact. Use `errors --unresolved` for current failures. The read-only `diagnose` command also separates empty series in older reports.
+
 ### Reviewing incomplete series
 
 The preview lists every blocker. Open `series-review.json` locally to see handled and blocked series by filename and UID. Keep this report private. Exact duplicate components collapse to one. If the export contains only individual exceptions, the script preserves active dated occurrences as standalone events and skips cancelled ones. Missing dates in the original series cannot be reconstructed. Check these against the source before applying. Existing primary-calendar matches still receive only a color change. Conflicting masters, ambiguous exceptions, and unsupported ranges block the import for review.

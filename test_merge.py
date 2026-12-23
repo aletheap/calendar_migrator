@@ -153,6 +153,73 @@ class Tests(unittest.TestCase):
         self.assertEqual(master["attendees"], moved["attendees"])
         self.assertEqual(master["attendees"][0]["email"], "nobody@example.com")
 
+    def test_resume_empty_series_preserves_edits_and_plan(self):
+        Path("a.ics").write_text(
+            a.replace("COUNT=9", "COUNT=4").replace(
+                "EXDATE;TZID=America/Los_Angeles:20261115T180000",
+                "EXDATE;TZID=America/Los_Angeles:20261025T180000,20261115T180000",
+            )
+        )
+        rows = self.rows()
+        master, moved = rows[0]["events"]
+        api = Fake()
+        legacy = {
+            "plan": merge.digest(["primary-v2", TZ, None, rows]),
+            "id": api.cal["id"],
+        }
+        merge.save(merge.STATE, legacy)
+        api.events[master["id"]] = dict(master, status="cancelled")
+        out = io.StringIO()
+        with patch("merge.sys.stdout", out), patch("merge.time.sleep"):
+            for mode in ("audit", "sample", "apply", "verify"):
+                merge.upload(api, rows, TZ, None, mode, include_owner=True)
+        self.assertEqual(
+            out.getvalue().count("Empty recurring series — safely skipped: 1"), 4
+        )
+        self.assertIn("Verified 3/3", out.getvalue())
+        self.assertEqual(api.events[master["id"]]["status"], "cancelled")
+        self.assertIn(
+            merge.inventory_key(moved),
+            {merge.inventory_key(e) for e in api.events.values()},
+        )
+        self.assertEqual(len(api.events), 4)
+        self.assertEqual(merge.json.loads(merge.STATE.read_text()), legacy)
+        self.assertEqual(merge.json.loads(Path("failed-events.json").read_text()), [])
+        self.assertEqual(rows, self.rows())
+
+    def test_empty_series_proof(self):
+        zone = merge.ZoneInfo(TZ)
+        trip = self.rows()[1]["events"][0]
+        dates = "EXDATE;VALUE=DATE:20261123,20261124"
+
+        def empty(*lines):
+            return merge.empty_series(dict(trip, recurrence=[*lines, dates]), zone)
+
+        self.assertTrue(empty("RRULE:FREQ=DAILY;COUNT=2"))
+        self.assertTrue(empty("RDATE;VALUE=DATE:20261124"))
+        self.assertFalse(empty("RRULE:FREQ=DAILY;COUNT=3"))
+        self.assertFalse(empty("RRULE:FREQ=DAILY"))
+        self.assertFalse(empty("RRULE:FREQ=DAILY;COUNT=2", "RDATE;VALUE=DATE:20261125"))
+        self.assertFalse(empty("RRULE:FREQ=INVALID"))
+        self.assertFalse(empty("RRULE:FREQ=DAILY;COUNT=2", "EXRULE:FREQ=DAILY"))
+        self.assertFalse(merge.empty_series(trip, zone))
+        self.assertFalse(merge.empty_series(self.rows()[0]["events"][0], zone))
+
+    def test_only_empty_series_no_writes(self):
+        rows = self.rows()[:1]
+        event = rows[0]["events"][0]
+        event["recurrence"] = ["RRULE:FREQ=DAILY;COUNT=1", "EXDATE:20261026T010000Z"]
+        rows[0]["events"] = [event]
+        api = Fake()
+        for mode in ("apply", "verify"):
+            merge.upload(api, rows, TZ, None, mode)
+        self.assertFalse(api.writes)
+        self.assertEqual(merge.json.loads(Path("failed-events.json").read_text()), [])
+        self.assertEqual(merge.eligible_rows(rows, TZ, [{"record": event["id"]}])[1], 0)
+        self.assertEqual(
+            merge.eligible_rows(rows, TZ, approved={event["id"]: "hash"})[1], 0
+        )
+
     def test_colors(self):
         r = self.rows()
         self.assertEqual(
@@ -1608,6 +1675,20 @@ class DiagnosticTests(unittest.TestCase):
             for p in Path(".").rglob("*")
             if p.is_file()
         }
+
+    def test_diagnose_old_empty_failures_offline(self):
+        self.meeting["recurrence"] = [
+            "RRULE:FREQ=DAILY;COUNT=1",
+            "EXDATE:20261026T010000Z",
+        ]
+        self.state["plan"] = merge.plan_identity(self.rows, TZ, None, False)[0]
+        merge.save(merge.STATE, self.state)
+        self.log(self.meeting)
+        before = self.snapshot()
+        with patch("merge.plan", return_value=(self.rows, {}, [])):
+            self.invoke().assert_not_called()
+        self.assertIn("Empty recurring series — safely skipped: 1", self.out.getvalue())
+        self.assertEqual(self.snapshot(), before)
 
     def test_cancelled_profiles(self):
         for event in (self.meeting, self.exception, self.trip, self.lunch):
