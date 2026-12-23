@@ -841,13 +841,34 @@ class Tests(unittest.TestCase):
         )
 
     def test_eta(self):
-
         with (
             patch("merge.sys.stderr", io.StringIO()) as stream,
             patch("merge.time.monotonic", side_effect=[0, 10]),
         ):
             merge.Progress(200).show(100, 2)
             self.assertIn("ETA 00:00:10", stream.getvalue())
+            self.assertNotIn("\r", stream.getvalue())
+            self.assertTrue(stream.getvalue().endswith("errors 2\n"))
+
+    def test_progress_overwrites_longer_initial_eta(self):
+        with (
+            patch("merge.sys.stderr", io.StringIO()) as stream,
+            patch.object(stream, "isatty", return_value=True),
+            patch("merge.time.monotonic", side_effect=[0, 0, 56, 7200]),
+        ):
+            progress = merge.Progress(9981)
+            progress.show(0, 0)
+            progress.show(82, 13)
+            progress.show(9981, 13)
+
+        # A carriage return moves the cursor but leaves the old suffix visible.
+        _, initial, update, final = stream.getvalue().split("\r")
+        self.assertIn("ETA calculating", initial)
+        visible = update + initial[len(update) :]
+        self.assertIn("82/9981", visible)
+        self.assertTrue(visible.rstrip().endswith("errors 13"), visible)
+        self.assertTrue(final.endswith("\n"))
+        self.assertIn("100.0%", final)
 
     def test_killed_error_writer(self):
         import subprocess, sys

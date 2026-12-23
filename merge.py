@@ -1491,6 +1491,7 @@ class Progress:
         self.start = time.monotonic()
         self.tty = sys.stderr.isatty()
         self.last = -1
+        self.previous_width = 0
 
     def show(self, done, errors):
         now = time.monotonic()
@@ -1507,8 +1508,13 @@ class Progress:
             eta = f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
         bars = int(fraction * 18)
         line = f"[{'#' * bars}{'-' * (18 - bars)}] {fraction:5.1%} {done}/{self.total} ETA {eta} errors {errors}"
+        if self.tty:
+            # Overwrite any suffix left when the ETA or counts get shorter.
+            width = len(line)
+            line = "\r" + line.ljust(self.previous_width)
+            self.previous_width = width
         print(
-            ("\r" if self.tty else "") + line,
+            line,
             file=sys.stderr,
             flush=True,
             end="" if self.tty and done < self.total else "\n",
