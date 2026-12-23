@@ -1,7 +1,9 @@
 import io
 import os
 import tempfile
+import threading
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -66,6 +68,11 @@ END:VEVENT
 
 
 class Fake:
+    gate = None
+
+    def worker(self):
+        return nullcontext(self)
+
     def __init__(self):
         self.cal = {
             "id": "mock@example.org",
@@ -98,7 +105,7 @@ class Fake:
         if path.endswith("/events/import"):
             assert "id" not in body and params == {"eventLabelVersion": 1}
             assert body["iCalUID"].endswith("@tavicalendar.invalid")
-            key = "google" + str(len(self.events))
+            key = "google-" + body["iCalUID"]
             self.events[key] = {"id": key, **body}
             return self.events[key]
         if not path.endswith("/events"):
@@ -488,7 +495,8 @@ class Tests(unittest.TestCase):
         api = Fake()
         merge.upload(api, rows, TZ, None, "sample", include_owner=True)
         self.assertTrue(any(p.endswith("/events/import") for p, _, _ in api.writes))
-        api.events["google0"]["attendees"] = []
+        meeting = next(e for e in api.events.values() if e.get("attendees"))
+        meeting["attendees"] = []
         with self.assertRaises(merge.CompletedWithFailures):
             merge.upload(api, rows, TZ, None, "apply", include_owner=True)
         self.assertIn("every guest", Path("failed-events.json").read_text())
@@ -553,11 +561,12 @@ class Tests(unittest.TestCase):
         rows = self.rows()
         api = Fake()
         merge.upload(api, rows, TZ, None, "sample", include_owner=True)
-        for event in [*rows[0]["events"], api.events["google0"]]:
+        meeting = next(e for e in api.events.values() if e.get("attendees"))
+        for event in [*rows[0]["events"], meeting]:
             self.assertEqual(
                 [g["email"] for g in event["attendees"]],
                 ["nobody@example.com"]
-                + (["mock@example.org"] if event is api.events["google0"] else []),
+                + (["mock@example.org"] if event is meeting else []),
             )
             self.assertNotIn("organizer", event)
             self.assertEqual(
@@ -673,8 +682,9 @@ class Tests(unittest.TestCase):
         for _ in range(2):
             merge.upload(api, rows, TZ, None, "sample", include_owner=True)
             self.assertEqual(len(api.events), 2)
+        meeting = next(e for e in api.events.values() if e.get("attendees"))
         self.assertEqual(
-            api.events["google1"]["attendees"][-1],
+            meeting["attendees"][-1],
             {"email": "mock@example.org", "responseStatus": "needsAction"},
         )
 
@@ -839,6 +849,173 @@ class Tests(unittest.TestCase):
             merge.json.loads(Path("failed-events.json").read_text())[0]["operation"],
             "recolor",
         )
+
+    def test_eight_workers_independent_sessions_and_shared_gate(self):
+        from google.auth.transport.requests import AuthorizedSession
+        from google.oauth2.credentials import Credentials
+
+        api = merge.Google.__new__(merge.Google)
+        api.gate = merge.RequestGate()
+        credentials = merge.SharedCredentials(Credentials("mock-token"))
+        api.session = self.enterContext(AuthorizedSession(credentials))
+        events = [
+            {
+                "id": str(i),
+                "eventLabelId": "a",
+                "extendedProperties": {"private": {"appleSource": "fake"}},
+            }
+            for i in range(16)
+        ]
+        actions = {e["id"]: ("insert", e["id"]) for e in events}
+        barrier = threading.Barrier(8, timeout=6)
+        sessions = {}
+        completed = []
+        sent = []
+        lock = threading.Lock()
+
+        def send(session, request, **kwargs):
+            payload = merge.json.loads(request.body)
+            self.assertEqual(request.headers["authorization"], "Bearer mock-token")
+            with lock:
+                sent.append(payload["id"])
+                sessions.setdefault(threading.get_ident(), set()).add(session)
+            barrier.wait()
+            return reply(data=payload)
+
+        def complete(event, future):
+            self.assertIs(threading.current_thread(), threading.main_thread())
+            self.assertTrue(future.result())
+            completed.append(event["id"])
+
+        with (
+            patch("requests.Session.send", send),
+            patch.object(api.gate, "acquire", wraps=api.gate.acquire) as starts,
+        ):
+            merge.write_pending(api, "/cal/events", {}, actions, events, 8, complete)
+        self.assertEqual(starts.call_count, 16)
+        self.assertCountEqual(sent, actions.keys())
+        self.assertCountEqual(completed, actions.keys())
+        self.assertEqual(len(sessions), 8)
+        self.assertTrue(all(len(values) == 1 for values in sessions.values()))
+        clients = set.union(*sessions.values())
+        self.assertEqual(len(clients), 8)
+        self.assertNotIn(api.session, clients)
+        self.assertTrue(all(s.credentials is credentials for s in clients))
+
+    def test_series_recolors_are_ordered_with_parallel_writes(self):
+        api = Fake()
+        existing = {
+            "series": {"id": "series"},
+            "instance": {"id": "instance", "recurringEventId": "series"},
+            "other": {"id": "other"},
+        }
+        actions = {i: ("recolor", i) for i in existing}
+        barrier = threading.Barrier(2, timeout=3)
+        master_done = threading.Event()
+
+        def write(client, path, inventory, event, action, eid):
+            if eid == "instance":
+                self.assertTrue(master_done.is_set())
+            else:
+                barrier.wait()
+                if eid == "series":
+                    master_done.set()
+            return True
+
+        with patch("merge.write_event", write):
+            merge.write_pending(
+                api,
+                "/events",
+                existing,
+                actions,
+                list(existing.values()),
+                4,
+                lambda e, f: f.result(),
+            )
+
+    def test_concurrent_failures_logged_once_and_resumed_serially(self):
+        api = Fake()
+        rows = self.rows()
+        barrier = threading.Barrier(4, timeout=3)
+        original = api.request
+
+        def request(path="", body=None, **kwargs):
+            if "/events" in path and body:
+                barrier.wait()
+                raise RuntimeError("test rejection")
+            return original(path, body=body, **kwargs)
+
+        api.request = request
+        with self.assertRaises(merge.CompletedWithFailures):
+            merge.upload(api, rows, TZ, None, "apply", include_owner=True)
+        errors = [merge.json.loads(line) for line in merge.LOG.read_text().splitlines()]
+        ids = [event["id"] for row in rows for event in row["events"]]
+        self.assertCountEqual([e["record"] for e in errors], ids)
+        self.assertEqual(
+            len(merge.json.loads(Path("failed-events.json").read_text())), 4
+        )
+        api.request = original
+        merge.upload(api, rows, TZ, None, "apply", include_owner=True, threads=1)
+        self.assertEqual(len(api.events), 4)
+        before = len(api.writes)
+        merge.upload(api, rows, TZ, None, "apply", include_owner=True, threads=8)
+        self.assertEqual(len(api.writes), before)
+        self.assertEqual(merge.json.loads(Path("failed-events.json").read_text()), [])
+
+    def test_fatal_failure_wakes_waiting_peer_and_stops_scheduling(self):
+        api = Fake()
+        api.gate = merge.RequestGate()
+        barrier = threading.Barrier(2, timeout=3)
+        started = []
+
+        def write(*args):
+            started.append(args[-1])
+            barrier.wait()
+            if args[-1] == "0":
+                raise merge.SystemFailure("quota exhausted")
+            api.gate.sleep(4)
+            self.fail("worker was not interrupted")
+
+        events = [{"id": str(i)} for i in range(20)]
+        actions = {e["id"]: ("insert", e["id"]) for e in events}
+        with (
+            patch("merge.write_event", write),
+            self.assertRaisesRegex(merge.SystemFailure, "quota exhausted"),
+        ):
+            merge.write_pending(
+                api, "/events", {}, actions, events, 2, lambda e, f: f.result()
+            )
+        self.assertCountEqual(started, ["0", "1"])
+        self.assertTrue(api.gate.stopped.is_set())
+
+    def test_duplicate_destinations_rejected_before_writes(self):
+        api = Fake()
+        rows = self.rows()
+        rows[0]["events"].append(rows[0]["events"][0])
+        with self.assertRaisesRegex(ValueError, "Duplicate destination"):
+            merge.upload(api, rows, TZ, None, "apply", include_owner=True)
+        self.assertFalse(api.writes)
+
+    def test_thread_flag(self):
+        argv = ["merge.py", "apply", "--tz", TZ, "--primary-not-exported"]
+        with (
+            patch.object(merge.sys, "argv", argv),
+            patch("merge.plan", return_value=([], {}, [])),
+            patch("merge.preview"),
+            patch("merge.Google"),
+            patch("merge.upload") as upload,
+            patch("merge.sys.stderr", io.StringIO()),
+        ):
+            merge.migrate()
+            self.assertEqual(upload.call_args.kwargs["threads"], 4)
+            argv.extend(["--threads", "8"])
+            merge.migrate()
+            self.assertEqual(upload.call_args.kwargs["threads"], 8)
+            for arg in ["0", "-1", "x"]:
+                argv[-1] = arg
+                with self.assertRaises(SystemExit):
+                    merge.migrate()
+            self.assertEqual(upload.call_count, 2)
 
     def test_eta(self):
         with (
@@ -1324,3 +1501,51 @@ class RecoveryTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 merge.migrate()
             google.assert_called_once()
+
+    def test_global_request_pacing_throttle_and_recovery(self):
+        clock = [0.0]
+
+        def advance(seconds):
+            clock[0] += seconds
+
+        gate = merge.RequestGate()
+        with (
+            patch("merge.time.monotonic", side_effect=lambda: clock[0]),
+            patch.object(gate, "sleep", side_effect=advance),
+        ):
+            gate.acquire()
+            gate.acquire()
+            self.assertEqual(clock[0], merge.MIN_INTERVAL)
+            gate.throttle(10)
+            gate.throttle(5)
+            gate.acquire()
+            self.assertEqual(clock[0], 10 + merge.MIN_INTERVAL)
+            self.assertEqual(gate.interval, 2 * merge.MIN_INTERVAL)
+            gate.acquire()
+            self.assertEqual(clock[0], 10 + 3 * merge.MIN_INTERVAL)
+            for _ in range(20):
+                gate.success()
+            self.assertLess(gate.interval, 2 * merge.MIN_INTERVAL)
+            for _ in range(100):
+                gate.success()
+            self.assertEqual(gate.interval, merge.MIN_INTERVAL)
+
+    def test_limit_responses_slow_all_clients(self):
+        for code in (403, 429):
+            self.api.gate = Mock()
+            self.send.side_effect = [
+                reply(code, {"reason": "rateLimitExceeded"}, retry_after="27"),
+                reply(data={"id": "ok"}),
+            ]
+            self.api.request("/cal/events", body={"id": "new"})
+            self.api.gate.throttle.assert_called_once_with(27)
+            self.assertEqual(self.api.gate.acquire.call_count, 2)
+            self.api.gate.success.assert_called_once()
+
+    def test_rate_limit_cooldown_pauses_all_workers(self):
+        self.api.gate = Mock()
+        self.api.cooldowns = 1
+        self.send.side_effect = [reply(429)] * 8 + [reply(data={})]
+        self.api.request("/cal/events")
+        self.api.gate.throttle.assert_called_with(900)
+        self.api.gate.sleep.assert_called_with(900)

@@ -107,6 +107,20 @@ Start in a fresh directory. Copy your exports and (if applicable) colors.json an
 - There is no automatic rollback. A partial run can be resumed. Do not delete the primary calendar or clear its events to start over. Keep the original exports and state. If you need to undo changes, inspect the imported event IDs and the previous colors first.
 - The automated tests use synthetic events and mock services. To run the included offline tests, use `python -m unittest -v`. The optional iCloud test requires caldav.
 
+### Parallel event writes
+
+`apply` and `sample` use up to four worker threads by default. Add `--threads 8` to try eight workers, or `--threads 1` for sequential writes. For example, if your primary export is named Personal.ics, you can run
+
+```sh
+python merge.py apply --tz America/Los_Angeles --primary-source 'Personal.ics' --threads 8
+```
+
+When resuming, keep your original account, files and flags, including any reviewed exclusions. Changing the worker count leaves the saved plan valid. Wait for the current process to finish or stop it with Ctrl-C and wait for the prompt before starting again. Requests already sent can still complete. A new run checks Google for prior successes before scheduling writes. Never start a second importer alongside the first.
+
+Each worker uses a separate HTTP session. All workers share one sign-in and one rate limiter. The importer spaces Calendar request starts at least 125 ms apart across workers, including retries and readbacks. A rate-limit response pauses all workers, honors a longer `Retry-After` and slows subsequent requests. After every 20 successes the importer reduces the delay toward the original pace. More workers can help when responses are slow. If Google frequently throttles the import, try fewer workers.
+
+The importer updates calendar labels before launching workers and verifies the destination after all workers finish. Updates to an existing series and its exceptions stay in source order. Other writes can finish out of order. The main thread counts completed attempts, updates the progress bar and writes error reports. One event failure does not stop unrelated events. On a fatal error or Ctrl-C, the importer stops scheduling work and waits for active requests to return or time out.
+
 ### Network timeouts and rate limits
 
 Calendar reads and writes retry explicit rate limits (HTTP 429 and HTTP 403 with `rateLimitExceeded`, `userRateLimitExceeded` or `quotaExceeded`). The importer waits 1, 2, 4, 8, 16, 32 and 64 seconds plus up to a second of random jitter per retry. A longer Google `Retry-After` takes precedence. The terminal shows the reason and delay without event details. Retry waits count toward elapsed time and ETA. Reads also retry connection errors, timeouts and transient server failures. By default, persistent rate limits or read failures stop the run after seven retries. Authentication and permission rejections do not use this backoff.

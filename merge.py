@@ -1,6 +1,7 @@
 """Merge Mac Calendar exports into the signed-in Google primary calendar. Offline by default."""
 
 import argparse
+import copy
 import errno
 import functools
 import hashlib
@@ -11,10 +12,12 @@ import random
 import re
 import sys
 import tempfile
+import threading
 import time
 import uuid
-from collections import Counter, defaultdict
-from contextlib import contextmanager
+from collections import Counter, defaultdict, deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -786,6 +789,76 @@ MAX_RETRIES = 7
 COOLDOWN_SECONDS = 15 * 60
 
 
+DEFAULT_THREADS = 4
+MIN_INTERVAL = 0.125  # At most eight Calendar request starts per second across workers.
+OUTPUT_LOCK = threading.Lock()
+
+
+def status(message, end="\n"):
+    with OUTPUT_LOCK:
+        print(message, file=sys.stderr, flush=True, end=end)
+
+
+class RequestGate:
+    """Space request starts, including retries, across all authenticated sessions."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.stopped = threading.Event()
+        self.next_start = self.pause_until = 0.0
+        self.interval = MIN_INTERVAL
+        self.successes = 0
+
+    def sleep(self, delay):
+        if self.stopped.wait(delay):
+            raise SystemFailure("Import stopped.")
+
+    def acquire(self):
+        while True:
+            with self.lock:
+                if self.stopped.is_set():
+                    raise SystemFailure("Import stopped.")
+                now = time.monotonic()
+                delay = max(self.next_start, self.pause_until) - now
+                if delay <= 0:
+                    self.next_start = now + self.interval
+                    return
+            # Recheck after waking in case another worker extended the pause.
+            self.sleep(delay)
+
+    def throttle(self, seconds):
+        with self.lock:
+            now = time.monotonic()
+            if now >= self.pause_until:
+                self.interval = min(5.0, self.interval * 2)
+            self.pause_until = max(self.pause_until, now + seconds)
+            self.successes = 0
+
+    def success(self):
+        with self.lock:
+            if self.interval > MIN_INTERVAL and time.monotonic() >= self.pause_until:
+                self.successes += 1
+                if self.successes >= 20:
+                    self.interval = max(MIN_INTERVAL, self.interval * 0.8)
+                    self.successes = 0
+
+
+class SharedCredentials:
+    """Serialize OAuth token access while allowing concurrent Calendar requests."""
+
+    def __init__(self, credentials):
+        self.credentials = credentials
+        self.lock = threading.Lock()
+
+    def before_request(self, *args, **kwargs):
+        with self.lock:
+            self.credentials.before_request(*args, **kwargs)
+
+    def refresh(self, request):
+        with self.lock:
+            self.credentials.refresh(request)
+
+
 def retry_after_seconds(response):
     value = response.headers.get("Retry-After") if response is not None else None
     if not isinstance(value, str):
@@ -801,19 +874,15 @@ def retry_after_seconds(response):
             return 0
 
 
-def backoff(attempt, reason, action, retry_after=0):
+def backoff(attempt, reason, action, retry_after=0, gate=None):
     delay = max(2 ** min(attempt, 6) + random.random(), retry_after)
-    print(
-        f"\n{reason}. Waiting {delay:.1f}s before {action}.",
-        file=sys.stderr,
-        flush=True,
-    )
-    time.sleep(delay)
+    status(f"\n{reason}. Waiting {delay:.1f}s before {action}.")
+    (gate.sleep if gate else time.sleep)(delay)
 
 
 def refresh_after_conflict(api, path, attempt, exc):
     if isinstance(exc, UncertainWrite):
-        backoff(attempt, str(exc), "checking the write", exc.retry_after)
+        backoff(attempt, str(exc), "checking the write", exc.retry_after, api.gate)
     else:
         time.sleep(0.4 * (attempt + 1))
     return api.request(path)
@@ -923,6 +992,7 @@ def update_labels(api, path, cal, rows):
 
 class Google:
     cooldowns = 0
+    gate = None
 
     def __init__(self):
         from google.auth.transport.requests import AuthorizedSession
@@ -934,7 +1004,16 @@ class Google:
         creds = flow.run_local_server(
             host="127.0.0.1", port=0, prompt="select_account", timeout_seconds=300
         )
-        self.session = AuthorizedSession(creds)
+        self.session = AuthorizedSession(SharedCredentials(creds))
+        self.gate = RequestGate()
+
+    @contextmanager
+    def worker(self):
+        from google.auth.transport.requests import AuthorizedSession
+
+        client = copy.copy(self)
+        with AuthorizedSession(self.session.credentials) as client.session:
+            yield client
 
     def request(self, path="", body=None, *, method=None, etag=None, **params):
         import requests
@@ -946,6 +1025,9 @@ class Google:
         for attempt in range(MAX_RETRIES + self.cooldowns + 1):
             res = None
             uncertain = False
+            limited = False
+            if self.gate:
+                self.gate.acquire()
             try:
                 res = self.session.request(
                     method,
@@ -958,7 +1040,10 @@ class Google:
                 if res.status_code == 412 and method == "PATCH" and etag:
                     raise StaleVersion("Google HTTP 412 on conditional patch")
                 if 200 <= res.status_code < 300:
-                    return res.json()
+                    result = res.json()
+                    if self.gate:
+                        self.gate.success()
+                    return result
             except requests.exceptions.SSLError as exc:
                 raise SystemFailure(
                     "TLS connection failed. Check the network and certificates."
@@ -990,6 +1075,7 @@ class Google:
                 ):
                     return self.request(path + "/" + quote(body["id"], safe=""))
                 if rate_limited(res):
+                    limited = True
                     reason = f"Google HTTP {res.status_code} rate limit"
                 elif res.status_code in (408, 500, 502, 503, 504):
                     reason = f"Google HTTP {res.status_code}"
@@ -998,6 +1084,13 @@ class Google:
                     self._raise_error(res, method, path)
 
             wait = retry_after_seconds(res)
+            if limited and self.gate:
+                pause = (
+                    COOLDOWN_SECONDS
+                    if MAX_RETRIES <= attempt < MAX_RETRIES + self.cooldowns
+                    else 2 ** min(attempt, 6)
+                )
+                self.gate.throttle(max(wait, pause))
             if uncertain:
                 if method == "PATCH" and etag:
                     # Callers compare identity, colors and the new ETag before retrying.
@@ -1008,7 +1101,7 @@ class Google:
                     method == "POST" and path.endswith("/events") and body.get("id")
                 ):
                     raise SystemFailure(f"{reason}. Cannot safely repeat this write.")
-                backoff(attempt, reason, "checking the new event", wait)
+                backoff(attempt, reason, "checking the new event", wait, self.gate)
                 try:
                     return self.request(path + "/" + quote(body["id"], safe=""))
                 except MissingResource:
@@ -1019,17 +1112,19 @@ class Google:
                 if used == self.cooldowns:
                     raise SystemFailure(f"{reason}. Retry limit reached for {method}.")
                 delay = max(COOLDOWN_SECONDS, wait)
-                print(
+                status(
                     f"\n{reason}. {method} cooldown {used + 1}/{self.cooldowns}. "
                     f"Retrying automatically in {delay / 60:.1f} minutes. "
                     "Press Ctrl-C to stop.",
-                    file=sys.stderr,
-                    flush=True,
                 )
-                time.sleep(delay)
+                (self.gate.sleep if self.gate else time.sleep)(delay)
             elif not uncertain:
                 backoff(
-                    attempt, reason, f"{method} retry {attempt + 1}/{MAX_RETRIES}", wait
+                    attempt,
+                    reason,
+                    f"{method} retry {attempt + 1}/{MAX_RETRIES}",
+                    wait,
+                    self.gate,
                 )
 
     def _find_import(self, path, uid, reason, wait):
@@ -1040,6 +1135,7 @@ class Google:
                 reason,
                 "checking the meeting import",
                 wait if attempt == 0 else 0,
+                self.gate,
             )
             copies = inventory(self, path.removesuffix("/import"), iCalUID=uid)
             matches = [
@@ -1142,7 +1238,7 @@ def check(expected, actual):
                     "Google did not return every guest for " + expected["id"]
                 )
             if found.get("responseStatus", "needsAction") != guest["responseStatus"]:
-                print("RSVP differs in Google for", expected["id"])
+                status("\nRSVP differs in Google for " + expected["id"])
         if (
             "organizer" in expected
             and actual.get("organizer", {}).get("email", "").casefold()
@@ -1378,7 +1474,10 @@ def upload(
     skip_reviewed=False,
     include_owner=False,
     review_new=None,
+    threads=DEFAULT_THREADS,
 ):
+    if threads < 1:
+        raise ValueError("Thread count must be positive.")
     cal = api.request("/primary")
     calendar_id = cal["id"]
     if primary_source is not None and primary_source not in {r["file"] for r in rows}:
@@ -1459,6 +1558,13 @@ def upload(
         ]
     pending = summarize_writes(target, actions, existing, mode)
     if mode != "verify":
+        destinations = [actions[e["id"]][1] for e in pending]
+        if len(set(destinations)) != len(destinations):
+            raise ValueError(
+                "Duplicate destination in write queue. No Google changes made."
+            )
+        if pending:
+            print(f"Event writes will use up to {min(len(pending), threads)} workers.")
         if confirm is not None and not confirm(calendar_id):
             print("Cancelled. No changes made.")
             return
@@ -1474,7 +1580,7 @@ def upload(
             "backgroundColor", ""
         ).upper() or actual.get("name") != label.get("name"):
             raise ValueError("Google did not return the expected labels.")
-    run_events(api, events_path, existing, target, actions, mode, pending)
+    run_events(api, events_path, existing, target, actions, mode, pending, threads)
 
 
 class SystemFailure(RuntimeError):
@@ -1513,10 +1619,8 @@ class Progress:
             width = len(line)
             line = "\r" + line.ljust(self.previous_width)
             self.previous_width = width
-        print(
+        status(
             line,
-            file=sys.stderr,
-            flush=True,
             end="" if self.tty and done < self.total else "\n",
         )
 
@@ -1533,7 +1637,68 @@ def failure(event, action, stage, exc):
     }
 
 
-def run_events(api, events_path, existing, target, actions, mode, pending):
+def write_event(api, path, existing, event, action, eid):
+    if action == "recolor":
+        return recolor_event(
+            api, path + "/" + quote(eid, safe=""), existing[eid], event["eventLabelId"]
+        )
+    if "iCalUID" in event:
+        payload = {k: v for k, v in event.items() if k != "id"}
+        result = api.request(path + "/import", body=payload, eventLabelVersion=1)
+    else:
+        result = api.request(path, body=event, eventLabelVersion=1, sendUpdates="none")
+    check(event, result)
+    return True
+
+
+def write_pending(api, path, existing, actions, pending, threads, complete):
+    # Keep a primary series and its exceptions in source order. Independent
+    # inserts have distinct migration identities, even for edited occurrences.
+    groups = defaultdict(deque)
+    for event in pending:
+        action, eid = actions[event["id"]]
+        series = existing[eid].get("recurringEventId") if action == "recolor" else None
+        groups[(action, series or eid)].append(event)
+    ready = deque(groups.values())
+    workers = min(threads, len(ready))
+    local = threading.local()
+    init_lock = threading.Lock()
+
+    def initialize():
+        with init_lock:
+            local.api = sessions.enter_context(api.worker())
+
+    def write(event):
+        return write_event(local.api, path, existing, event, *actions[event["id"]])
+
+    # Only the coordinator updates the reports, error journal and progress.
+    # Never enqueue the entire import: a fatal error must stop further writes.
+    active = {}
+    with (
+        ExitStack() as sessions,
+        ThreadPoolExecutor(max_workers=workers, initializer=initialize) as pool,
+    ):
+        try:
+            while ready or active:
+                while ready and len(active) < workers:
+                    group = ready.popleft()
+                    event = group.popleft()
+                    active[pool.submit(write, event)] = event, group
+                done, _ = wait(active, return_when=FIRST_COMPLETED)
+                for future in done:
+                    event, group = active.pop(future)
+                    complete(event, future)
+                    if group:
+                        ready.appendleft(group)
+        except BaseException:
+            if api.gate is not None:
+                api.gate.stopped.set()
+            for future in active:
+                future.cancel()
+            raise
+
+
+def run_events(api, events_path, existing, target, actions, mode, pending, threads):
     if mode == "verify":
         pending = []
     added = recolored = 0
@@ -1555,35 +1720,26 @@ def run_events(api, events_path, existing, target, actions, mode, pending):
         )
         progress = Progress(len(pending))
         progress.show(0, 0)
-    for index, event in enumerate(pending, 1):
-        action, eid = actions[event["id"]]
-        try:
-            if action == "recolor":
-                if recolor_event(
-                    api,
-                    events_path + "/" + quote(eid, safe=""),
-                    existing[eid],
-                    event["eventLabelId"],
-                ):
-                    recolored += 1
+        finished = 0
+
+        def complete(event, future):
+            nonlocal added, recolored, finished
+            action, _ = actions[event["id"]]
+            try:
+                changed = future.result()
+            except SystemFailure:
+                raise
+            except (RuntimeError, ValueError) as exc:
+                record(event, action, "write", exc)
             else:
-                if "iCalUID" in event:
-                    payload = {k: v for k, v in event.items() if k != "id"}
-                    result = api.request(
-                        events_path + "/import", body=payload, eventLabelVersion=1
-                    )
+                if action == "recolor":
+                    recolored += int(changed)
                 else:
-                    result = api.request(
-                        events_path, body=event, eventLabelVersion=1, sendUpdates="none"
-                    )
-                check(event, result)
-                added += 1
-        except SystemFailure:
-            raise
-        except (RuntimeError, ValueError) as exc:
-            record(event, action, "write", exc)
-        time.sleep(0.25)
-        progress.show(index, len(errors))
+                    added += 1
+            finished += 1
+            progress.show(finished, len(errors))
+
+        write_pending(api, events_path, existing, actions, pending, threads, complete)
     print(f"Verifying {len(target)} selected records against Google...", flush=True)
     final = inventory(api, events_path) if pending else existing
     for event in target:
@@ -1666,6 +1822,13 @@ def migrate():
         metavar="N",
         help="Allow N extra retries per request, 15 minutes apart, after short retries run out (default 0)",
     )
+    p.add_argument(
+        "--threads",
+        type=int,
+        default=DEFAULT_THREADS,
+        metavar="N",
+        help="Maximum concurrent event writes (default %(default)s, use 1 for serial writes)",
+    )
     source = p.add_mutually_exclusive_group()
     source.add_argument(
         "--primary-source", help="Filename of export of destination primary calendar"
@@ -1691,6 +1854,8 @@ def migrate():
         help="Review additional absent primary records on a resumed apply --skip-reviewed",
     )
     args = p.parse_args()
+    if args.threads < 1:
+        p.error("--threads must be positive")
     if args.cooldowns < 0:
         p.error("--cooldowns must be nonnegative")
     if args.review_new and (args.mode != "apply" or not args.skip_reviewed):
@@ -1743,6 +1908,7 @@ def migrate():
         args.tz,
         args.primary_source,
         args.mode,
+        threads=args.threads,
         confirm=confirm,
         skip_reviewed=args.skip_reviewed,
         include_owner=args.include_owner,
