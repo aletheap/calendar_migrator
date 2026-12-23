@@ -41,15 +41,18 @@ def duration(seconds):
 
 
 class Dashboard:
-    def __init__(self, pending, workers, gate, console):
+    def __init__(self, pending, workers, gate, console, source_files=()):
         self.console = console
+        self.printed_roster = False
+        self.overflow = False
         self.workers = workers
         self.gate = gate
         self.total = len(pending)
-        self.totals = Counter(map(source, pending))
+        self.totals = Counter(dict.fromkeys(source_files, 0))
+        self.totals.update(map(source, pending))
         self.counts = Counter()
         self.failed = Counter()
-        self.recent = deque(maxlen=12)
+        self.recent = deque(maxlen=4)
         self.start = time.monotonic()
         self.done = self.errors = self.limits = self.transient = self.recovered = 0
         self.history = deque()
@@ -58,8 +61,33 @@ class Dashboard:
         self.retrying = set()
         self.lock = threading.Lock()
 
+    def print_sources(self):
+        # A Live region taller than the terminal gets cropped by Rich. Preserve
+        # the complete list in scrollback instead of redrawing offscreen rows.
+        self.console.print(
+            f"All {len(self.totals)} sources · attempted / planned writes"
+        )
+        for name in self.totals:
+            self.console.print(
+                Text(
+                    f"{self.source_status(name, self.counts, self.failed)}  {printable(name)}"
+                )
+            )
+
+    def source_status(self, name, counts, failed):
+        total = self.totals[name]
+        if not total:
+            return "No pending writes"
+        return f"{counts[name]}/{total}" + (
+            f"  !{failed[name]}" if failed[name] else ""
+        )
+
     @contextmanager
     def live(self):
+        self.overflow = len(self.totals) + 9 > self.console.height
+        if self.overflow:
+            self.print_sources()
+            self.printed_roster = True
         self.gate.dashboard = self
         try:
             with Live(
@@ -72,6 +100,8 @@ class Dashboard:
                 yield
         finally:
             self.gate.dashboard = None
+            if self.overflow:
+                self.print_sources()
 
     @contextmanager
     def worker(self, event):
@@ -125,6 +155,14 @@ class Dashboard:
                 )
                 self.recent.appendleft((name, event_time(event["start"]), kind))
             self.retrying.discard(event["id"])
+            finished = self.counts[name] == self.totals[name]
+        if self.printed_roster and finished:
+            # Print outside the stats lock because Rich can trigger a refresh.
+            self.console.print(
+                Text(
+                    f"{self.source_status(name, self.counts, self.failed)}  {printable(name)}"
+                )
+            )
 
     def render(self):
         width, height = self.console.size
@@ -138,7 +176,6 @@ class Dashboard:
             buckets = Counter(max(0, int((now - t) // 10)) for t in self.history)
             done, errors, recovered = self.done, self.errors, self.recovered
             limits, transient = self.limits, self.transient
-            active = {name for _, name in self.active.values()}
             waiting = len(self.waiting)
             busy = len(self.active) - waiting
             delay = paused or max(0, max(self.waiting.values(), default=0) - now)
@@ -160,7 +197,9 @@ class Dashboard:
         def bar(label, amount, total, suffix, color):
             grid = Table.grid(expand=True, padding=(0, 1))
             grid.add_column(
-                width=min(36, width // 2), no_wrap=True, overflow="ellipsis"
+                width=min(max(36, len(label)), width // 2),
+                no_wrap=True,
+                overflow="ellipsis",
             )
             grid.add_column(ratio=1)
             grid.add_column(no_wrap=True)
@@ -222,44 +261,51 @@ class Dashboard:
             "bold red" if errors else "dim",
         )
 
-        # Prioritize the feed on short terminals. Show active files first when
-        # the whole list doesn't fit. Per-file counts include failed attempts.
-        room = max(0, height - len(rows) - 2)
-        feed_size = min(12, max(1, room // 2), max(0, room - 1))
-        files = min(len(self.totals), max(0, room - feed_size - 2))
-        if files and width >= 52:
-            names = list(self.totals)
-            if files < len(names):
-                # Keep recently finished files ahead of untouched ones.
-                latest = list(dict.fromkeys(name for name, _, _ in recent))
-                names.sort(
-                    key=lambda n: (n not in active, n not in latest, not counts[n])
-                )
+        # Reserve four successes, both headings and at least three status rows.
+        # Compact metrics before moving an oversized roster to scrollback.
+        if len(self.totals) + 9 > height:
+            self.overflow = True
+            hint = (
+                "full list in scrollback"
+                if self.printed_roster
+                else f"expand to {len(self.totals) + 9} rows for full list"
+            )
             line(
-                f"Sources  ·  {files} of {len(names)}  ·  attempted / planned",
+                f"Sources · {len(self.totals)} files · {hint}",
                 "bold blue",
             )
-            for name in names[:files]:
-                suffix = f"{counts[name]}/{self.totals[name]}"
-                if failed[name]:
-                    suffix += f"  !{failed[name]}"
-                bar(
-                    printable(name),
-                    counts[name],
-                    self.totals[name],
-                    suffix,
-                    "yellow" if failed[name] else "green",
-                )
-        if feed_size:
+        else:
+            available = height - len(self.totals) - 6
+            if len(rows) > available:
+                # Keep overall progress, ETA and errors even at minimum height.
+                rows = rows[: available - 1] + rows[-1:]
+            line(
+                f"Sources  ·  {len(self.totals)} files  ·  attempted / planned writes",
+                "bold blue",
+            )
+            for name, total in self.totals.items():
+                suffix = self.source_status(name, counts, failed)
+                if total and width >= 52:
+                    bar(
+                        printable(name),
+                        counts[name],
+                        total,
+                        suffix,
+                        "yellow" if failed[name] else "green",
+                    )
+                else:
+                    line(f"{suffix}  {printable(name)}", "" if total else "dim")
+        if len(rows) + 5 > height:
+            rows = rows[: max(1, height - 7)] + rows[-2:]
+        if recent or height > len(rows):
             line(
                 "Latest successes  ·  source file : event start  ·  newest first",
                 "bold green",
             )
             if not recent:
                 line("Waiting for the first confirmed write…", "dim")
-            shown = recent[:feed_size]
-            label_width = max((len(name) for name, _, _ in shown), default=0)
-            for name, start, kind in shown:
+            label_width = max((len(name) for name, _, _ in recent), default=0)
+            for name, start, kind in recent:
                 suffix = f" : {start}" + (f"  {kind}" if width >= 64 else "")
                 text = Text(
                     printable(name), style="green", no_wrap=True, overflow="ellipsis"

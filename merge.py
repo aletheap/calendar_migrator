@@ -1603,6 +1603,7 @@ def upload(
         return
     if not target and not skipped:
         raise ValueError("No eligible records. No Google changes made.")
+    source_files = [row["file"] for row in rows]
     rows = [row for row in rows if row["events"]]
     merged = merged_labels(cal, rows) if target else []
     owner_count = sum(
@@ -1649,7 +1650,16 @@ def upload(
         ).upper() or actual.get("name") != label.get("name"):
             raise ValueError("Google did not return the expected labels.")
     run_events(
-        api, events_path, existing, target, actions, mode, pending, threads, plain=plain
+        api,
+        events_path,
+        existing,
+        target,
+        actions,
+        mode,
+        pending,
+        threads,
+        plain=plain,
+        source_files=source_files,
     )
 
 
@@ -1773,7 +1783,7 @@ def write_pending(api, path, existing, actions, pending, threads, complete):
             raise
 
 
-def live_dashboard(pending, threads, gate, plain):
+def live_dashboard(pending, threads, gate, plain, source_files=()):
     if plain or gate is None or not sys.stderr.isatty() or not sys.stdout.isatty():
         return None
     try:
@@ -1785,11 +1795,21 @@ def live_dashboard(pending, threads, gate, plain):
     console = Console(stderr=True, markup=False, highlight=False, emoji=False)
     if console.is_dumb_terminal:
         return None
-    return Dashboard(pending, min(threads, len(pending)), gate, console)
+    return Dashboard(pending, min(threads, len(pending)), gate, console, source_files)
 
 
 def run_events(
-    api, events_path, existing, target, actions, mode, pending, threads, *, plain=False
+    api,
+    events_path,
+    existing,
+    target,
+    actions,
+    mode,
+    pending,
+    threads,
+    *,
+    plain=False,
+    source_files=(),
 ):
     if mode == "verify":
         pending = []
@@ -1810,7 +1830,7 @@ def run_events(
             "Progress counts pending writes only. Final verification follows.",
             flush=True,
         )
-        display = live_dashboard(pending, threads, api.gate, plain)
+        display = live_dashboard(pending, threads, api.gate, plain, source_files)
         if not display:
             progress = Progress(len(pending))
             progress.show(0, 0)

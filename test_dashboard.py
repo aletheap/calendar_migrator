@@ -35,6 +35,35 @@ class DashboardTests(unittest.TestCase):
             self.console.print(self.board.render())
         return output.get()
 
+    def test_complete_source_list_and_four_successes(self):
+        self.console.height = 24
+        names = [f"Plan [{i}].ics" for i in range(1, 15)]
+        self.board = Dashboard(self.events[:10], 4, self.gate, self.console, names)
+        for e in self.events[:8]:
+            self.board.complete(e, "insert", True, True)
+        output = self.render()
+        roster, feed = output.split("Latest successes")
+        self.assertLessEqual(len(output.splitlines()), 24)
+        for name in names:
+            self.assertIn(name, roster)
+        self.assertEqual(roster.count("No pending writes"), 4)
+        self.assertIn("8/10", roster)
+        self.assertEqual(feed.count("Imported"), 4)
+        self.assertNotIn("Plan [4].ics", feed)
+        self.assertIn("Plan [8].ics", feed)
+
+    def test_oversized_roster_in_scrollback(self):
+        self.console.height = 12
+        names = [f"Source-{i}.ics" for i in range(200)]
+        self.board = Dashboard(self.events, 4, self.gate, self.console, names)
+        with self.board.live():
+            self.board.complete(self.events[0], "insert", True, True)
+        output = self.output.getvalue()
+        for name in names:
+            self.assertIn(name, output)
+        self.assertIn("1/1  Plan [1].ics", output)
+        self.assertIn("scrollback", self.render())
+
     def test_success_feed_order_and_privacy(self):
         first, second, bad, latest = self.events[:4]
         second["start"] = {
@@ -84,7 +113,7 @@ class DashboardTests(unittest.TestCase):
         with patch("migration_dashboard.time.monotonic", return_value=1):
             for e in self.events[:15]:
                 self.board.complete(e, "insert", True, True)
-        self.assertEqual(len(self.board.recent), 12)
+        self.assertEqual(len(self.board.recent), 4)
         with patch("migration_dashboard.time.monotonic", return_value=120):
             self.board.complete(self.events[-1], "insert", True, True)
             result = self.render()
@@ -136,7 +165,7 @@ class DashboardTests(unittest.TestCase):
             (20, 10, 10),
         )
         self.assertFalse(self.board.retrying)
-        self.assertEqual(len(self.board.recent), 10)
+        self.assertEqual(len(self.board.recent), 4)
 
     def test_cleanup_after_interruption(self):
         with self.assertRaises(KeyboardInterrupt), self.board.live():
