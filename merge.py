@@ -416,7 +416,7 @@ def series(group, zone, label, source, uid, notes):
     return [body] + copies
 
 
-def plan(folder, tz):
+def plan(folder, tz, *, persist=True):
     zone = ZoneInfo(tz)
     files = sorted(
         p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".ics"
@@ -518,6 +518,8 @@ def plan(folder, tz):
         rows.append(dict(file=src, apple=apple, label=label, events=events))
     if not any(r["events"] for r in rows):
         problems.append("No events to import")
+    if not persist:
+        return rows, notes, problems
     if review:
         save(REVIEW, {**previous, **review})
         print(
@@ -1005,19 +1007,28 @@ def update_labels(api, path, cal, rows):
 class Google:
     cooldowns = 0
     gate = None
+    readonly = False
 
-    def __init__(self):
+    def __init__(self, *, readonly=False):
         from google.auth.transport.requests import AuthorizedSession
         from google_auth_oauthlib.flow import InstalledAppFlow
 
+        self.readonly = readonly
+        scopes = [scope + ".readonly" for scope in SCOPES] if readonly else SCOPES
         flow = InstalledAppFlow.from_client_secrets_file(
-            "credentials.json", scopes=SCOPES
+            "credentials.json", scopes=scopes
         )
         creds = flow.run_local_server(
-            host="127.0.0.1", port=0, prompt="select_account", timeout_seconds=300
+            host="127.0.0.1",
+            port=0,
+            prompt="select_account",
+            timeout_seconds=300,
+            **({"authorization_prompt_message": None} if readonly else {}),
         )
         self.session = AuthorizedSession(SharedCredentials(creds))
         self.gate = RequestGate()
+        if readonly:
+            self.gate.interval = 1.0  # Leave room for an active import.
 
     @contextmanager
     def worker(self):
@@ -1032,6 +1043,8 @@ class Google:
         from google.auth.exceptions import TransportError
 
         method = method or ("POST" if body is not None else "GET")
+        if self.readonly and (method != "GET" or body is not None):
+            raise SystemFailure("Diagnostic requests must be read-only.")
         # Each request has its own budget. A read checking a timed-out POST
         # must resume that read, without replaying the outer POST.
         for attempt in range(MAX_RETRIES + self.cooldowns + 1):
@@ -1205,25 +1218,30 @@ class Google:
         raise RuntimeError(f"Google HTTP {status} during {operation}: {detail}")
 
 
-def inventory(api, path, **filters):
+def inventory_items(api, path, *, include_deleted=False, **filters):
     params = {
         **filters,
         "maxResults": 2500,
         "singleEvents": "false",
-        "showDeleted": "false",
+        "showDeleted": "true" if include_deleted else "false",
         "fields": "nextPageToken,items(id,eventType,eventLabelId,colorId,status,extendedProperties,iCalUID,originalStartTime,recurringEventId,etag,attendees(email,responseStatus),organizer(email))",
     }
-    found = {}
     while True:
         data = api.request(path, **params)
-        for e in data.get("items", []):
-            key = inventory_key(e)
-            if key in found and found[key]["id"] != e["id"]:
-                raise ValueError("Duplicate migration identity in destination")
-            found[key] = e
+        yield from data.get("items", [])
         if not data.get("nextPageToken"):
-            return found
+            return
         params["pageToken"] = data["nextPageToken"]
+
+
+def inventory(api, path, **filters):
+    found = {}
+    for e in inventory_items(api, path, **filters):
+        key = inventory_key(e)
+        if key in found and found[key]["id"] != e["id"]:
+            raise ValueError("Duplicate migration identity in destination")
+        found[key] = e
+    return found
 
 
 def check(expected, actual):
@@ -1480,6 +1498,21 @@ def summarize_writes(target, actions, existing, mode):
     return pending
 
 
+def plan_identity(rows, tz, primary_source, skip_reviewed):
+    if primary_source is not None and primary_source not in {r["file"] for r in rows}:
+        raise ValueError("--primary-source must match an export filename exactly.")
+    fingerprint = digest(["primary-v2", tz, primary_source, rows])
+    reviewed = None
+    if skip_reviewed:
+        reviewed = json.loads(Path("skip-reviewed.json").read_text("utf8"))
+        if not isinstance(reviewed, list) or not reviewed:
+            raise ValueError(
+                "Expected a nonempty copy of matching-review.json in skip-reviewed.json"
+            )
+        fingerprint = digest([fingerprint, reviewed])
+    return fingerprint, reviewed
+
+
 def upload(
     api,
     rows,
@@ -1497,17 +1530,7 @@ def upload(
         raise ValueError("Thread count must be positive.")
     cal = api.request("/primary")
     calendar_id = cal["id"]
-    if primary_source is not None and primary_source not in {r["file"] for r in rows}:
-        raise ValueError("--primary-source must match an export filename exactly.")
-    fingerprint = digest(["primary-v2", tz, primary_source, rows])
-    reviewed = None
-    if skip_reviewed:
-        reviewed = json.loads(Path("skip-reviewed.json").read_text("utf8"))
-        if not isinstance(reviewed, list) or not reviewed:
-            raise ValueError(
-                "Expected a nonempty copy of matching-review.json in skip-reviewed.json"
-            )
-        fingerprint = digest([fingerprint, reviewed])
+    fingerprint, reviewed = plan_identity(rows, tz, primary_source, skip_reviewed)
     state = {"plan": fingerprint, "id": calendar_id}
     approved = {}
     if review_new is not None and (
@@ -1837,8 +1860,250 @@ def run_events(
         )
 
 
+class DiagnosticError(Exception):
+    """Only fixed, non-sensitive messages are safe to display."""
+
+
+def diagnostic_failures(unresolved):
+    if unresolved:
+        path = Path("failed-events.json")
+        if not path.exists():
+            raise DiagnosticError("No completed apply or verify report found.")
+        entries = json.loads(path.read_bytes())
+        if not isinstance(entries, list):
+            raise DiagnosticError("Invalid unresolved report.")
+    else:
+        # Atomic replacements give us a single snapshot even during apply.
+        entries = []
+        last = None
+        skipped = 0
+        for line in read_history().splitlines():
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                entry = None
+            if not isinstance(entry, dict) or not entry.get("run"):
+                skipped += 1
+                continue
+            if entry["run"] != last:
+                last = entry["run"]
+                entries.clear()
+            entries.append(entry)
+        if skipped:
+            print(f"Skipped legacy or unreadable log lines: {skipped}")
+        if PENDING.exists():
+            print("An error is being saved and may appear in the next snapshot.")
+    if any(
+        e.get("operation") not in {"insert", "copied", "review", "recolor", "preserve"}
+        for e in entries
+    ):
+        raise DiagnosticError("Unrecognized error report format.")
+    return {e["record"]: e["operation"] for e in entries}
+
+
+def source_key(private):
+    return tuple(
+        private.get(k) for k in ("appleSource", "sourceUIDHash", "sourceOccurrence")
+    )
+
+
+def diagnostic_matches(api, path, selected):
+    # Match by stable migration identity first. Native primary events have
+    # their original Google IDs and require a UID plus recurrence occurrence.
+    native = defaultdict(list)
+    metadata = defaultdict(list)
+    for eid, (expected, action) in selected.items():
+        key = source_key(expected["extendedProperties"]["private"])
+        if action in ("preserve", "recolor"):
+            native[key[1:]].append(eid)
+        else:
+            metadata[key].append(eid)
+    matches = defaultdict(dict)
+    for actual in inventory_items(api, path, include_deleted=True):
+        ids = set()
+        for key in (actual["id"], inventory_key(actual)):
+            if key in selected:
+                ids.add(key)
+        if native and actual.get("iCalUID"):
+            ids.update(native.get((digest(actual["iCalUID"]), occurrence(actual)), ()))
+        private = actual.get("extendedProperties", {}).get("private", {})
+        ids.update(metadata.get(source_key(private), ()))
+        for key in ids:
+            matches[key][actual["id"]] = actual
+    return matches
+
+
+def diagnostic_fields(expected, action, matches):
+    if not matches:
+        return {"No matching record found"}
+    if len(matches) > 1:
+        return {"Multiple matching records"}
+    actual = next(iter(matches.values()))
+    if actual.get("status") == "cancelled":
+        # Deleted entries can be tombstones with no other fields.
+        return {"Cancelled or deleted"}
+    if action == "preserve":
+        return (
+            set()
+            if actual.get("eventType") == "fromGmail"
+            else {"Gmail event type changed"}
+        )
+    issues = set()
+    if not actual.get("eventLabelId"):
+        issues.add("Color label missing")
+    elif actual["eventLabelId"] != expected["eventLabelId"]:
+        issues.add("Color label differs")
+    if action == "recolor":
+        return issues
+    if inventory_key(actual) != expected["id"]:
+        issues.add("Migration identity differs")
+    private = actual.get("extendedProperties", {}).get("private", {})
+    if not private.get("appleSource"):
+        issues.add("Source filename metadata missing")
+    elif (
+        private["appleSource"]
+        != expected["extendedProperties"]["private"]["appleSource"]
+    ):
+        issues.add("Source filename metadata differs")
+    if expected.get("iCalUID"):
+        if not actual.get("iCalUID"):
+            issues.add("Meeting UID missing")
+        elif expected["iCalUID"] != actual["iCalUID"]:
+            issues.add("Meeting UID differs")
+        guests = {g.get("email", "").casefold() for g in actual.get("attendees", [])}
+        if any(
+            g["email"].casefold() not in guests for g in expected.get("attendees", [])
+        ):
+            issues.add("Expected attendee missing")
+        if (
+            "organizer" in expected
+            and actual.get("organizer", {}).get("email", "").casefold()
+            != expected["organizer"]["email"].casefold()
+        ):
+            issues.add("Organizer missing or different")
+    return issues
+
+
+def diagnose(args):
+    failures = diagnostic_failures(args.unresolved)
+    scope = (
+        "Last completed apply/verify"
+        if args.unresolved
+        else "Latest run with logged errors"
+    )
+    print(f"{scope} — distinct records: {len(failures)}")
+    if not failures:
+        return
+    if not STATE.exists():
+        raise DiagnosticError(
+            "Missing destination.json. Use the original migration folder."
+        )
+    saved = json.loads(STATE.read_bytes())
+    rows, _, problems = plan(args.folder, args.tz, persist=False)
+    if problems:
+        raise DiagnosticError("Could not rebuild the original plan from these exports.")
+    fingerprint, reviewed = plan_identity(
+        rows, args.tz, args.primary_source, args.skip_reviewed
+    )
+    if saved.get("plan") != fingerprint:
+        raise DiagnosticError(
+            "Saved plan differs. Check exports, time zone, primary source and --skip-reviewed."
+        )
+    excluded = {item["record"] for item in reviewed or []} | set(
+        saved.get("additional_exclusions", {})
+    )
+    selected = {}
+    for row in rows:
+        for event in row["events"]:
+            eid = event["id"]
+            if eid not in failures or eid in excluded:
+                continue
+            if eid in selected:
+                raise DiagnosticError("Duplicate record in migration plan.")
+            operation = failures[eid]
+            if args.include_owner and operation == "insert":
+                event = include_calendar_owner(event, saved["id"])
+            selected[eid] = event, operation
+    if len(selected) != len(failures):
+        raise DiagnosticError(
+            "The selected report includes records outside this migration plan."
+        )
+
+    print(
+        "Choose the original Google account in the browser for read-only access.",
+        flush=True,
+    )
+    api = Google(readonly=True)
+    try:
+        calendar_id = api.request("/primary", fields="id")["id"]
+        if calendar_id != saved["id"]:
+            raise DiagnosticError("Wrong Google account. No events were requested.")
+        matches = diagnostic_matches(
+            api, "/" + quote(calendar_id, safe="") + "/events", selected
+        )
+    finally:
+        api.session.close()
+
+    counts = Counter()
+    kinds = Counter()
+    ok = 0
+    for eid, (expected, operation) in selected.items():
+        issues = diagnostic_fields(expected, operation, matches[eid])
+        if not issues:
+            ok += 1
+            continue
+        counts.update(issues)
+        if operation in ("preserve", "recolor"):
+            kinds["Existing primary events"] += 1
+        elif expected.get("iCalUID"):
+            kinds["Meeting copies"] += 1
+        else:
+            kinds["Ordinary copies"] += 1
+    print(f"Now passing verification: {ok}")
+    print(f"Still unresolved: {len(selected) - ok}")
+    for label, n in sorted(kinds.items()):
+        print(f"{n:6}  {label}")
+    if counts:
+        print("Findings by field (one record can have several)")
+        for label, n in sorted(counts.items(), key=lambda pair: (-pair[1], pair[0])):
+            print(f"{n:6}  {label}")
+    print("Read-only check finished. No changes made.")
+
+
+def diagnostic_cli():
+    p = argparse.ArgumentParser(
+        description="Check failed events with read-only Google access. Prints aggregate counts only."
+    )
+    p.add_argument("mode", choices=["diagnose"])
+    p.add_argument("--tz", required=True)
+    p.add_argument("--folder", type=Path, default=Path("exports"))
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--primary-source")
+    source.add_argument("--primary-not-exported", action="store_true")
+    p.add_argument("--skip-reviewed", action="store_true")
+    p.add_argument("--include-owner", action="store_true")
+    p.add_argument(
+        "--unresolved",
+        action="store_true",
+        help="Use the last completed apply/verify report instead of the latest logged run",
+    )
+    args = p.parse_args()
+    try:
+        diagnose(args)
+    except DiagnosticError as exc:
+        raise SystemExit(str(exc)) from None
+    except KeyboardInterrupt:
+        raise SystemExit("Diagnostic cancelled.") from None
+    except Exception:  # Raw API and file errors can contain private data.
+        raise SystemExit(
+            "Diagnostic stopped. Check local files, sign-in and Google access. No raw details printed."
+        ) from None
+
+
 def main():
     os.umask(0o077)
+    if sys.argv[1:2] == ["diagnose"]:
+        return diagnostic_cli()
     if sys.argv[1:2] == ["errors"]:
         p = argparse.ArgumentParser(
             description="Local counts only. No Google connection."
@@ -1860,7 +2125,7 @@ def main():
 def migrate():
     p = argparse.ArgumentParser(
         description=__doc__,
-        epilog="For local error counts run python merge.py errors [--unresolved].",
+        epilog="For local error counts run python merge.py errors [--unresolved]. For read-only Google checks run python merge.py diagnose --help.",
     )
     p.add_argument(
         "mode",

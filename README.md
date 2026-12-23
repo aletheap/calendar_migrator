@@ -173,6 +173,21 @@ Individual event API rejections, recolor failures and verification mismatches ar
 * failed-events.json lists only unresolved records after the last completed apply or verify. Sample uses sample-failures.json. An interrupted run can leave a previous report in place. Check the history for the latest errors.
 * Exit code 3 means the run finished with unresolved records. Run the same apply command to retry missing copies and unfinished recolors. Existing copies that failed verification are reported for review and never blindly duplicated or overwritten. Keep destination.json, exports and reviewed exclusions unchanged. Explicitly excluded records are separate from the failure report.
 
+### Check failed events against Google without changing anything
+
+Run this from the migration directory in a second Terminal tab, even while an import is running. Substitute the same time zone, source selection, exports folder and flags you used for the migration.
+
+```sh
+.venv/bin/python merge.py diagnose --tz America/Los_Angeles --primary-source 'Personal.ics' --skip-reviewed --include-owner
+```
+
+- The default is a snapshot of the latest run with logged failures, deduplicated by migration record. If the current run has logged no errors, this can be a previous run. New errors after the snapshot require another check.
+- After verification, add `--unresolved` to check only the last completed apply or verify report. That report can be stale during another import.
+- Use `--primary-not-exported` if that was the original selection. Omit `--skip-reviewed` or `--include-owner` if you did not use them. Saved additional exclusions are honored automatically.
+- Select the original destination account in the browser. This command requests only `calendar.calendars.readonly` and `calendar.events.owned.readonly`. It checks the saved plan and account, then reads paginated primary calendar metadata including cancelled entries. It uses no writer lock and makes no changes to calendar events, exports, state, reports or logs.
+
+The summary prints aggregate counts only. It separates missing, ambiguous and cancelled records and checks migration identity, event label, source filename metadata and expected meeting participants. Native primary events use their original UID and occurrence. An imported meeting can have a different Google event ID and still match by migration iCalUID. Each unresolved event can contribute to several field counts. A missing match means the diagnostic could not identify a copy with the available keys. It cannot prove that no copy exists. This checks current Google state, which can differ from the original response.
+
 ### Local error summaries and crash recovery
 
 Run `python merge.py errors` for cumulative counts (including repeated attempts), or `python merge.py errors --unresolved` for the latest completed apply or verify report. These read-only commands can run alongside the importer. They print fixed categories, HTTP statuses, known reason codes and counts only. They never contact Google. The unresolved report can be stale during a run.

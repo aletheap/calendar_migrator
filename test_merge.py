@@ -1549,3 +1549,260 @@ class RecoveryTests(unittest.TestCase):
         self.api.request("/cal/events")
         self.api.gate.throttle.assert_called_with(900)
         self.api.gate.sleep.assert_called_with(900)
+
+
+class DiagnosticTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(folder.name)
+        Path("exports").mkdir()
+        Path("exports/secret-source.ics").write_text(a)
+        Path("exports/trips.ics").write_text(b.replace("UID:one", "UID:trip"))
+        self.rows, _, errors = merge.plan(Path("exports"), TZ)
+        self.assertFalse(errors)
+        self.meeting, self.exception = self.rows[0]["events"]
+        self.trip, self.lunch = self.rows[1]["events"]
+        self.owner = "private-owner@example.com"
+        self.state = {
+            "id": self.owner,
+            "plan": merge.digest(["primary-v2", TZ, None, self.rows]),
+        }
+        merge.save(merge.STATE, self.state)
+        self.args = [
+            "merge.py",
+            "diagnose",
+            "--tz",
+            TZ,
+            "--primary-not-exported",
+            "--include-owner",
+        ]
+        self.api = Mock()
+        self.out = io.StringIO()
+
+    def log(self, event, operation="insert", run="latest"):
+        merge.append_error(
+            {
+                "record": event["id"],
+                "operation": operation,
+                "run": run,
+                "error": "Private error text",
+                "summary": "Private title",
+            }
+        )
+
+    def invoke(self, *flags):
+        with (
+            patch.object(merge.sys, "argv", self.args + list(flags)),
+            patch.object(merge.sys, "stdout", self.out),
+            patch.object(merge.sys, "stderr", self.out),
+            patch("merge.Google", return_value=self.api) as google,
+        ):
+            merge.main()
+        return google
+
+    def snapshot(self):
+        return {
+            p: (p.read_bytes(), p.stat().st_mtime_ns)
+            for p in Path(".").rglob("*")
+            if p.is_file()
+        }
+
+    def test_live_readonly_with_lock_held(self):
+        self.log(self.exception, run="previous")
+        for e in [self.trip, self.lunch, self.meeting, self.meeting]:
+            self.log(e)
+        meeting = merge.include_calendar_owner(self.meeting, self.owner)
+        self.api.request.side_effect = [
+            {"id": self.owner},
+            {
+                "items": [
+                    dict(meeting, id="google-server-id"),
+                    dict(self.trip, eventLabelId="other", extendedProperties={}),
+                ],
+                "nextPageToken": "page2",
+            },
+            {"items": [{"id": self.lunch["id"], "status": "cancelled"}]},
+        ]
+        with merge.single_writer():
+            merge.PENDING.write_bytes(b"uncommitted")
+            before = self.snapshot()
+            with (
+                patch("merge.save", side_effect=AssertionError),
+                patch("merge.single_writer", side_effect=AssertionError),
+            ):
+                self.invoke().assert_called_once_with(readonly=True)
+            self.assertEqual(before, self.snapshot())
+        self.assertEqual(self.api.request.call_count, 3)
+        self.api.session.close.assert_called_once()
+        for call in self.api.request.call_args_list:
+            self.assertEqual(len(call.args), 1)
+            self.assertNotIn("body", call.kwargs)
+            self.assertEqual(call.kwargs.get("method", "GET"), "GET")
+        self.assertEqual(self.api.request.call_args.kwargs["pageToken"], "page2")
+        self.assertEqual(self.api.request.call_args.kwargs["showDeleted"], "true")
+        out = self.out.getvalue()
+        for expected in [
+            "distinct records: 3",
+            "Now passing verification: 1",
+            "Still unresolved: 2",
+            "Color label differs",
+            "Source filename metadata missing",
+            "Cancelled or deleted",
+            "error is being saved",
+        ]:
+            self.assertIn(expected, out)
+        for private in [
+            self.owner,
+            self.trip["id"],
+            "Private title",
+            "Private error",
+            "google-server-id",
+            "secret-source",
+            "trips.ics",
+            "2026",
+            "nobody@example.com",
+            "Dinner",
+            "Trip",
+        ]:
+            self.assertNotIn(private, out)
+
+    def test_saved_exclusions_and_primary_occurrence(self):
+        self.args.remove("--primary-not-exported")
+        self.args.extend(["--primary-source", "secret-source.ics", "--skip-reviewed"])
+        merge.save(Path("skip-reviewed.json"), [{"record": "skipped"}])
+        fingerprint, _ = merge.plan_identity(self.rows, TZ, "secret-source.ics", True)
+        merge.save(
+            merge.STATE,
+            dict(self.state, plan=fingerprint, additional_exclusions={"another": "x"}),
+        )
+        self.log(self.trip)
+        merge.save(
+            Path("failed-events.json"),
+            [{"record": self.exception["id"], "operation": "recolor"}],
+        )
+        self.api.request.side_effect = [
+            {"id": self.owner},
+            {
+                "items": [
+                    {"id": "primary", "iCalUID": "one", "eventLabelId": "wrong"},
+                    {
+                        "id": "occurrence",
+                        "iCalUID": "one",
+                        "recurringEventId": "primary",
+                        "originalStartTime": {"dateTime": "2026-11-01T18:00:00-08:00"},
+                        "eventLabelId": self.exception["eventLabelId"],
+                    },
+                ]
+            },
+        ]
+        self.invoke("--unresolved")
+        self.assertIn("Now passing verification: 1", self.out.getvalue())
+        self.assertNotIn("secret-source", self.out.getvalue())
+
+    def test_missing_and_ambiguous_records_and_metadata_fallback(self):
+        self.log(self.lunch)
+        self.log(self.trip)
+        self.log(self.meeting)
+        self.api.request.side_effect = [
+            {"id": self.owner},
+            {
+                "items": [
+                    dict(self.meeting, id="one"),
+                    dict(self.meeting, id="two"),
+                    dict(self.lunch, id="other"),
+                ]
+            },
+        ]
+        self.invoke()
+        for text in [
+            "No matching record found",
+            "Multiple matching records",
+            "Migration identity differs",
+            "Still unresolved: 3",
+        ]:
+            self.assertIn(text, self.out.getvalue())
+
+    def test_grouped_fields_and_attendees(self):
+        expected = dict(self.meeting, organizer={"email": "private@example.org"})
+        changed = dict(
+            expected,
+            iCalUID="x",
+            eventLabelId=None,
+            attendees=[],
+            organizer={},
+            extendedProperties={"private": {"appleSource": "diff"}},
+        )
+        self.assertEqual(
+            merge.diagnostic_fields(expected, "insert", {"one": changed}),
+            {
+                "Color label missing",
+                "Meeting UID differs",
+                "Source filename metadata differs",
+                "Expected attendee missing",
+                "Organizer missing or different",
+            },
+        )
+        self.assertEqual(
+            merge.diagnostic_fields(
+                expected, "preserve", {"one": {"eventType": "fromGmail"}}
+            ),
+            set(),
+        )
+
+    def test_no_entries_or_stale_plan_no_sign_in(self):
+        self.invoke().assert_not_called()
+        self.log(self.trip)
+        merge.save(merge.STATE, dict(self.state, plan="different"))
+        with (
+            patch("merge.Google") as google,
+            self.assertRaisesRegex(SystemExit, "Saved plan differs"),
+            patch.object(merge.sys, "argv", self.args),
+            patch.object(merge.sys, "stdout", self.out),
+        ):
+            merge.main()
+        google.assert_not_called()
+
+    def test_wrong_account_and_private_exception(self):
+        self.log(self.trip)
+        self.api.request.side_effect = [
+            {"id": "wrong@example.com"},
+            RuntimeError("private@example.com"),
+        ]
+        with self.assertRaisesRegex(SystemExit, "Wrong Google account"):
+            self.invoke()
+        self.assertEqual(self.api.request.call_count, 1)
+        with self.assertRaises(SystemExit) as error:
+            self.invoke()
+        self.assertNotIn("@", str(error.exception) + self.out.getvalue())
+
+    def test_oauth_and_request_guard(self):
+        with (
+            patch(
+                "google_auth_oauthlib.flow.InstalledAppFlow.from_client_secrets_file"
+            ) as factory,
+            patch("google.auth.transport.requests.AuthorizedSession"),
+        ):
+            api = merge.Google(readonly=True)
+            self.assertEqual(
+                set(factory.call_args.kwargs["scopes"]),
+                {
+                    "https://www.googleapis.com/auth/calendar.calendars.readonly",
+                    "https://www.googleapis.com/auth/calendar.events.owned.readonly",
+                },
+            )
+            self.assertIsNone(
+                factory.return_value.run_local_server.call_args.kwargs[
+                    "authorization_prompt_message"
+                ]
+            )
+            for kwargs in [
+                {"body": {}},
+                {"method": "PATCH"},
+                {"method": "DELETE"},
+                {"method": "POST"},
+            ]:
+                with self.assertRaises(merge.SystemFailure):
+                    api.request("/events", **kwargs)
+            api.session.request.assert_not_called()
