@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.ics
+*.icbu
+exports/
+*.json
+*.tmp
+preview.html
+.ruff_cache/
+*.jsonl
+.tavi-writer.lock
+.DS_Store
+*.log
+*.zip
+*.ICS
+.env
+.env.*
