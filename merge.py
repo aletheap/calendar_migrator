@@ -1,0 +1,1597 @@
+"""Merge Mac Calendar exports into the signed-in Google primary calendar. Offline by default."""
+
+import argparse
+import errno
+import functools
+import tempfile
+from contextlib import contextmanager
+import hashlib
+import html
+import json
+import os
+import re
+import sys
+import time
+import uuid
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import quote, unquote
+from zoneinfo import ZoneInfo
+
+from icalendar import Calendar
+
+UTC = timezone.utc
+API = "https://www.googleapis.com/calendar/v3/calendars"
+SCOPES = [
+    "https://www.googleapis.com/auth/calendar.calendars",
+    "https://www.googleapis.com/auth/calendar.events.owned",
+]
+COLORS = Path("colors.json")
+STATE = Path("destination.json")
+HEX = re.compile(r"#[0-9a-fA-F]{6}")
+
+
+def digest(obj):
+    return hashlib.sha256(
+        json.dumps(obj, sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()
+
+
+def many(obj, key):
+    value = obj.get(key, [])
+    return value if isinstance(value, list) else [value]
+
+
+def read_time(prop, zone):
+    dt = prop.dt
+    if not isinstance(dt, datetime):
+        if not hasattr(dt, "year"):
+            raise ValueError("Unsupported date or RDATE period")
+        return dt
+    tzid = str(prop.params.get("TZID", "")).lstrip("/")
+    if tzid:
+        if "Tzfile/" in tzid:
+            tzid = tzid.split("Tzfile/")[-1]
+        fixed = re.fullmatch(r"(?:GMT|UTC)([+-])(\d{1,2})(?::?(\d{2}))?", tzid, re.I)
+        if fixed:
+            sign, hours, mins = fixed.groups()
+            if int(mins or 0) or int(hours) > 14:
+                raise ValueError(
+                    "Unsupported fixed offset for recurrence-safe conversion: " + tzid
+                )
+            # IANA Etc/GMT names use POSIX signs, opposite to ISO offsets.
+            offset = int(hours) * (1 if sign == "-" else -1)
+            tzid = f"Etc/GMT{offset:+d}" if offset else "UTC"
+        z = ZoneInfo(tzid)
+        if dt.tzinfo and dt.utcoffset() != dt.replace(tzinfo=z).utcoffset():
+            raise ValueError("Timezone offset disagrees with " + tzid)
+        dt = dt.replace(tzinfo=z)
+    elif dt.tzinfo is None:
+        dt = dt.replace(tzinfo=zone)
+    elif not isinstance(dt.tzinfo, ZoneInfo):
+        dt = dt.astimezone(ZoneInfo("UTC"))
+    if dt.astimezone(UTC).astimezone(dt.tzinfo).replace(tzinfo=None) != dt.replace(
+        tzinfo=None
+    ):
+        raise ValueError("Nonexistent local time during DST transition")
+    return dt
+
+
+def google_time(dt):
+    if isinstance(dt, datetime):
+        return {"dateTime": dt.isoformat(), "timeZone": dt.tzinfo.key}
+    return {"date": dt.isoformat()}
+
+
+def stamp(dt):
+    if isinstance(dt, datetime):
+        return dt.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+    return dt.strftime("%Y%m%d")
+
+
+def alarms(event, notes):
+    minutes = set()
+    for alarm in event.walk("VALARM"):
+        trigger = alarm.get("TRIGGER")
+        delta = getattr(trigger, "dt", None)
+        if (
+            str(alarm.get("ACTION", "")).upper() in ("DISPLAY", "AUDIO")
+            and isinstance(delta, timedelta)
+            and trigger.params.get("RELATED", "START") == "START"
+            and -2419200 <= delta.total_seconds() <= 0
+            and delta.total_seconds() % 60 == 0
+            and "REPEAT" not in alarm
+        ):
+            minutes.add(int(-delta.total_seconds() / 60))
+        else:
+            notes["Unsupported alarms omitted"] += 1
+    if len(minutes) > 5:
+        notes["Extra alarms omitted"] += len(minutes) - 5
+    result = {"useDefault": False}
+    if minutes:
+        result["overrides"] = [
+            {"method": "popup", "minutes": n} for n in sorted(minutes)[:5]
+        ]
+    return result
+
+
+REVIEW = Path("participant-review.json")
+
+
+def email_for(value):
+    for raw in (str(value), str(value.params.get("EMAIL", ""))):
+        raw = raw.strip()
+        if raw.lower().startswith("mailto:"):
+            raw = unquote(raw[7:].split("?")[0]).strip()
+        if re.fullmatch(r"[^@\s<>:,;]+@[^@\s<>:,;]+", raw):
+            return raw
+    return None
+
+
+def collect_people(component, src, uid, previous, review):
+    for role in ("ORGANIZER", "ATTENDEE"):
+        for value in many(component, role):
+            value.params.pop("X-TAVI-LOCAL-ONLY", None)
+            if email_for(value):
+                continue
+            raw = str(value)
+            name = str(value.params.get("CN", ""))
+            identity = [src, uid, role, raw, name, str(value.params.get("EMAIL", ""))]
+            token = digest(identity)
+            prior = previous.get(token, {})
+            replacement = str(prior.get("email", "")).strip()
+            review.setdefault(
+                token,
+                {
+                    "file": src,
+                    "uid": uid,
+                    "role": role,
+                    "name": name,
+                    "event": str(component.get("SUMMARY", "")),
+                    "original": raw,
+                    "original_email": identity[-1],
+                    "email": replacement,
+                },
+            )
+            if replacement:
+                if replacement == "LOCAL_ONLY":
+                    value.params["X-TAVI-LOCAL-ONLY"] = "TRUE"
+                else:
+                    value.params["EMAIL"] = replacement
+            else:
+                value.params.pop("X-TAVI-LOCAL-ONLY", None)
+
+
+def participants(e, master, event, notes):
+    fallback = []
+
+    def entries(key):
+        items = many(e if key in e or master is None else master, key)
+        keep = []
+        for value in items:
+            if not email_for(value) and value.params.get("X-TAVI-LOCAL-ONLY") == "TRUE":
+                notes["Participant records retained locally only"] += 1
+            elif not email_for(value):
+                role = "Organizer" if key == "ORGANIZER" else "Guest"
+                name = (
+                    str(value.params.get("CN", "")).strip()
+                    or str(value).strip()
+                    or "Unknown"
+                )
+                status = str(value.params.get("PARTSTAT", "")).strip()
+                line = f"{role}: {name}"
+                if status:
+                    line += f" ({status})"
+                fallback.append(line)
+                notes["Participant entries added to descriptions"] += 1
+            else:
+                keep.append(value)
+        return keep
+
+    def person(value):
+        email = email_for(value)
+        if not email:
+            raise ValueError(
+                "Participant lacks a usable email address. Edit participant-review.json locally."
+            )
+        result = {"email": email}
+        if value.params.get("CN"):
+            result["displayName"] = str(value.params["CN"])
+        return result
+
+    organizers = entries("ORGANIZER")
+    if len(organizers) > 1:
+        raise ValueError("Multiple organizers on an event")
+    if organizers:
+        event["organizer"] = person(organizers[0])
+    guests = {}
+    for value in entries("ATTENDEE"):
+        guest = person(value)
+        status = str(value.params.get("PARTSTAT", "NEEDS-ACTION")).upper()
+        mapping = {
+            "ACCEPTED": "accepted",
+            "TENTATIVE": "tentative",
+            "DECLINED": "declined",
+            "NEEDS-ACTION": "needsAction",
+        }
+        if status not in mapping:
+            notes["Unsupported RSVP values mapped to needsAction"] += 1
+        guest["responseStatus"] = mapping.get(status, "needsAction")
+        if str(value.params.get("ROLE", "")).upper() == "OPT-PARTICIPANT":
+            guest["optional"] = True
+        if str(value.params.get("CUTYPE", "")).upper() in ("ROOM", "RESOURCE"):
+            guest["resource"] = True
+        key = guest["email"].casefold()
+        if key in guests and guests[key] != guest:
+            raise ValueError("Conflicting guest records for the same email")
+        guests[key] = guest
+    if guests:
+        event["attendees"] = list(guests.values())
+        notes["Records with guest lists"] += 1
+    if guests or organizers:
+        event["iCalUID"] = event["id"] + "@tavicalendar.invalid"
+    return fallback
+
+
+def inventory_key(item):
+    uid = item.get("iCalUID", "")
+    if not item.get("recurringEventId") and re.fullmatch(
+        r"ac[0-9a-f]{64}@tavicalendar\.invalid", uid
+    ):
+        return uid.split("@")[0]
+    return item["id"]
+
+
+def make_event(e, zone, label, source, uid, key, notes, master=None):
+    start = read_time(e["DTSTART"], zone)
+    timed = isinstance(start, datetime)
+    if "DTEND" in e:
+        end = read_time(e["DTEND"], zone)
+    elif "DURATION" in e:
+        end = start + e.decoded("DURATION")
+    elif master is not None and "DTSTART" in master and "DTEND" in master:
+        end = start + (
+            read_time(master["DTEND"], zone) - read_time(master["DTSTART"], zone)
+        )
+    elif master is not None and "DURATION" in master:
+        end = start + master.decoded("DURATION")
+    else:
+        end = start + timedelta(minutes=1) if timed else start + timedelta(days=1)
+    if timed != isinstance(end, datetime):
+        raise ValueError("Date and time types differ")
+    if timed and end.astimezone(UTC) == start.astimezone(UTC):
+        end = (start.astimezone(UTC) + timedelta(minutes=1)).astimezone(start.tzinfo)
+        notes["Zero-length events set to one minute"] += 1
+    elif timed and "DTEND" not in e and "DURATION" not in e and master is None:
+        notes["Missing timed end set to one minute"] += 1
+    if end.astimezone(UTC) <= start.astimezone(UTC) if timed else end <= start:
+        raise ValueError("Nonpositive duration")
+
+    def val(k):
+        return str(e.get(k, master.get(k, "") if master is not None else ""))
+
+    desc = val("DESCRIPTION")
+    if val("URL") and val("URL") not in desc:
+        desc = (desc + "\n" + val("URL")).strip()
+    if "ATTACH" in e:
+        notes["Events copied without attachments"] += 1
+    eid = "ac" + digest([source, uid, key])
+    event = {
+        "id": eid,
+        "summary": val("SUMMARY") or "(Untitled)",
+        "start": google_time(start),
+        "end": google_time(end),
+        "eventLabelId": label["id"],
+        "reminders": alarms(e, notes),
+        "extendedProperties": {
+            "private": {
+                "appleSource": source,
+                "sourceUIDHash": digest(uid),
+                "sourceOccurrence": key or "master",
+            }
+        },
+    }
+    fallback = participants(e, master, event, notes)
+    if fallback:
+        section = "Participants without email" + "\n" + "\n".join(fallback)
+        desc = desc + "\n\n" + section if desc else section
+    if desc:
+        event["description"] = html.escape(desc, quote=False).replace("\n", "<br>")
+    if val("LOCATION"):
+        event["location"] = val("LOCATION")
+    if val("TRANSP").upper() == "TRANSPARENT":
+        event["transparency"] = "transparent"
+    if val("CLASS").upper() in ("PRIVATE", "CONFIDENTIAL"):
+        event["visibility"] = "private"
+    if val("STATUS").upper() == "TENTATIVE":
+        event["status"] = "tentative"
+    return event
+
+
+def series(group, zone, label, source, uid, notes):
+    for item in group:
+        if item.errors:
+            raise ValueError(str(item.errors))
+    if len(group) > 1:
+        unique = {e.to_ical(): e for e in group}
+        if len(unique) < len(group):
+            notes["Identical duplicate components collapsed"] += len(group) - len(
+                unique
+            )
+            group = list(unique.values())
+    roots = [e for e in group if "RECURRENCE-ID" not in e]
+    if not roots:
+        copies = []
+        seen = set()
+        for e in group:
+            rid = e["RECURRENCE-ID"]
+            if "RANGE" in rid.params or any(
+                k in e for k in ("RRULE", "RDATE", "EXRULE", "EXDATE")
+            ):
+                raise ValueError(
+                    "Missing master with range or recurrence rules; cannot infer the series"
+                )
+            key = stamp(read_time(rid, zone))
+            if key in seen:
+                raise ValueError(
+                    "Missing master with conflicting copies of the same occurrence"
+                )
+            seen.add(key)
+            if str(e.get("STATUS", "")).upper() == "CANCELLED":
+                notes["Cancelled occurrences without a master skipped"] += 1
+                continue
+            if "DTSTART" not in e:
+                raise ValueError(
+                    "Missing master and no DTSTART on an active occurrence"
+                )
+            copies.append(make_event(e, zone, label, source, uid, key, notes))
+        if copies:
+            notes["Occurrences without a master recovered individually"] += len(copies)
+        return copies
+    if len(roots) > 1:
+        raise ValueError(
+            f"{len(roots)} distinct masters for one UID; cannot safely pick one"
+        )
+    root = roots[0]
+    if str(root.get("STATUS", "")).upper() == "CANCELLED":
+        notes["Cancelled events or series skipped"] += 1
+        return []
+    body = make_event(root, zone, label, source, uid, "", notes)
+    start = read_time(root["DTSTART"], zone)
+    timed = isinstance(start, datetime)
+    local = start.tzinfo if timed else zone
+
+    def dtkey(prop):
+        value = read_time(prop, local)
+        if isinstance(value, datetime) != timed:
+            raise ValueError("Recurrence date type mismatch")
+        return stamp(value)
+
+    lines = []
+    for k in ("RRULE", "EXRULE"):
+        for rule in many(root, k):
+            lines.append(k + ":" + rule.to_ical().decode())
+    dates = {"RDATE": set(), "EXDATE": set()}
+    for k in dates:
+        for v in many(root, k):
+            for p in v.dts:
+                dates[k].add(dtkey(p))
+    copies = []
+    seen = set()
+    for e in group:
+        if e is root:
+            continue
+        rid = e["RECURRENCE-ID"]
+        if "RANGE" in rid.params or "RRULE" in e:
+            raise ValueError("Unsupported range exception")
+        key = dtkey(rid)
+        if key in seen:
+            raise ValueError("Duplicate recurrence exception")
+        seen.add(key)
+        dates["EXDATE"].add(key)
+        if str(e.get("STATUS", "")).upper() != "CANCELLED":
+            copies.append(make_event(e, local, label, source, uid, key, notes, root))
+            notes["Edited occurrences become standalone events"] += 1
+        else:
+            notes["Cancelled occurrences excluded"] += 1
+    if (dates["EXDATE"] or lines) and not ("RRULE" in root or dates["RDATE"]):
+        raise ValueError("Exclusions without recurrence")
+    for k, values in dates.items():
+        if values:
+            lines.append(
+                k + (":" if timed else ";VALUE=DATE:") + ",".join(sorted(values))
+            )
+    if lines:
+        if timed and body["end"]["timeZone"] != body["start"]["timeZone"]:
+            body["end"] = google_time(
+                datetime.fromisoformat(body["end"]["dateTime"]).astimezone(local)
+            )
+        body["recurrence"] = lines
+    return [body] + copies
+
+
+def plan(folder, tz):
+    zone = ZoneInfo(tz)
+    files = sorted(
+        p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".ics"
+    )
+    if not files:
+        raise ValueError("No .ics files found in " + str(folder))
+    if len(files) > 200:
+        raise ValueError("Google allows 200 labels per calendar")
+    colors = json.loads(COLORS.read_text("utf8")) if COLORS.exists() else {}
+    rows = []
+    problems = []
+    notes = Counter()
+    diagnostics = []
+    owners = {}
+    previous = json.loads(REVIEW.read_text("utf8")) if REVIEW.exists() else {}
+    review = {}
+    names = set()
+    for path in files:
+        src = path.name
+        try:
+            cal = Calendar.from_ical(path.read_bytes())
+            if cal.name != "VCALENDAR" or cal.errors:
+                raise ValueError("Invalid VCALENDAR")
+        except Exception as exc:
+            problems.append(f"{src}: {exc}")
+            continue
+        name = (
+            str(cal.get("X-WR-CALNAME") or cal.get("NAME") or path.stem).strip()[:50]
+            or "Calendar"
+        )
+        base = name
+        n = 1
+        while name.casefold() in names:
+            n += 1
+            name = base[:44] + f" ({n})"
+        names.add(name.casefold())
+        raw = str(cal.get("X-APPLE-CALENDAR-COLOR") or cal.get("COLOR") or "").strip()
+        apple = (
+            raw[:7].upper()
+            if re.fullmatch(r"#[a-fA-F0-9]{6}(?:[a-fA-F0-9]{2})?", raw)
+            else ""
+        )
+        colors.setdefault(src, apple)
+        color = str(colors[src]).strip().upper()
+        if not HEX.fullmatch(color):
+            problems.append(f"{src} needs a #RRGGBB value in colors.json")
+            color = ""
+        label = {
+            "id": str(uuid.uuid5(uuid.NAMESPACE_URL, "apple-calendar/" + src)),
+            "name": name,
+            "backgroundColor": color,
+        }
+        groups = defaultdict(list)
+        for i, e in enumerate(cal.walk("VEVENT"), 1):
+            uid = str(e.get("UID", "")).strip()
+            if not uid:
+                problems.append(f"{src} event {i} has no UID")
+                continue
+            collect_people(e, src, uid, previous, review)
+            groups[uid].append(e)
+        events = []
+        for uid, group in groups.items():
+            if uid in owners:
+                notes["UIDs in multiple calendars kept separately"] += 1
+            owners[uid] = src
+            try:
+                local_notes = Counter()
+                recovered = series(group, zone, label, src, uid, local_notes)
+                events.extend(recovered)
+                notes.update(local_notes)
+                if any(
+                    "without a master" in k or "duplicate components" in k
+                    for k in local_notes
+                ):
+                    diagnostics.append(
+                        {"file": src, "uid": uid, "handled": dict(local_notes)}
+                    )
+            except Exception as exc:
+                problems.append(f"{src} • {uid} • {exc}")
+                diagnostics.append(
+                    {
+                        "file": src,
+                        "uid": uid,
+                        "blocked": str(exc),
+                        "components": [
+                            {
+                                "kind": "exception"
+                                if "RECURRENCE-ID" in item
+                                else "master",
+                                "status": str(item.get("STATUS", "unspecified")),
+                                "sequence": str(item.get("SEQUENCE", "unspecified")),
+                                "has_start": "DTSTART" in item,
+                                "has_rule": "RRULE" in item,
+                            }
+                            for item in group
+                        ],
+                    }
+                )
+        rows.append(dict(file=src, apple=apple, label=label, events=events))
+    if not any(r["events"] for r in rows):
+        problems.append("No events to import")
+    if review:
+        save(REVIEW, {**previous, **review})
+        print(
+            f"{len(review)} participant entries for optional local review in participant-review.json. Keep this file private."
+        )
+    save(Path("series-review.json"), diagnostics)
+    save(COLORS, colors)
+    return rows, notes, problems
+
+
+LOG = Path("event-errors.jsonl")
+PENDING = Path(".event-error.pending.json")
+
+
+def sync_directory(directory):
+    if os.name != "posix":
+        return
+    fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            if exc.errno not in (errno.EINVAL, errno.ENOTSUP):
+                raise
+            warn_sync()
+    finally:
+        os.close(fd)
+
+
+@functools.lru_cache(maxsize=1)
+def warn_sync():
+    print(
+        "Full disk synchronization unavailable on this filesystem. Using best-effort durability.",
+        file=sys.stderr,
+    )
+
+
+def atomic_write(path, data):
+    # Build a complete replacement in the same directory, never edit the live file.
+    fd, name = tempfile.mkstemp(
+        dir=path.parent, prefix="." + path.name + ".", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+            if sys.platform == "darwin":
+                import fcntl
+
+                try:
+                    fcntl.fcntl(f.fileno(), getattr(fcntl, "F_FULLFSYNC", 51))
+                except OSError as exc:
+                    if exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.ENOTTY):
+                        raise
+                    warn_sync()
+        os.replace(name, path)
+        sync_directory(path.parent)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def save(path, data):
+    atomic_write(path, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode())
+
+
+def read_history():
+    try:
+        return LOG.read_bytes()
+    except FileNotFoundError:
+        return b""
+
+
+def recover_error():
+    if not PENDING.exists():
+        return
+    pending = json.loads(PENDING.read_bytes())
+    current = read_history()
+    line = (json.dumps(pending["entry"], ensure_ascii=False) + "\n").encode()
+    size = pending["length"]
+    if (
+        len(current) < size
+        or hashlib.sha256(current[:size]).hexdigest() != pending["before"]
+    ):
+        raise RuntimeError(
+            "Error history changed outside the importer. Keep the log and pending file for recovery."
+        )
+    suffix = (b"\n" if size and current[size - 1 : size] != b"\n" else b"") + line
+    if len(current) == size:
+        atomic_write(LOG, current + suffix)
+    elif current[size:] != suffix:
+        raise RuntimeError(
+            "Unexpected error history suffix. Keep the log and pending file for recovery."
+        )
+    # A crash after replace but before unlink must not duplicate the record.
+    sync_directory(LOG.parent)
+    PENDING.unlink()
+    sync_directory(LOG.parent)
+
+
+def append_error(entry):
+    recover_error()
+    old = read_history()
+    save(
+        PENDING,
+        {"length": len(old), "before": hashlib.sha256(old).hexdigest(), "entry": entry},
+    )
+    recover_error()
+
+
+@contextmanager
+def single_writer():
+    with Path(".tavi-writer.lock").open("a+b") as f:
+        if os.name == "posix":
+            import fcntl
+
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SystemExit(
+                    "Another migration is running in this directory."
+                ) from None
+        elif os.name == "nt":
+            import msvcrt
+
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        recover_error()
+        yield
+
+
+def category(item):
+    if not isinstance(item, dict) or not isinstance(item.get("error"), str):
+        return "Unreadable entry"
+    msg = item["error"]
+    code = re.search(r"HTTP ([1-5][0-9]{2})\b", msg)
+    reason = re.search(r'"reason"\s*:\s*"([^"]+)"', msg)
+    known = {
+        "eventTypeRestriction",
+        "invalid",
+        "invalidParameter",
+        "participantIsNeitherOrganizerNorAttendee",
+        "forbiddenForNonOrganizer",
+        "notFound",
+        "duplicate",
+        "failedPrecondition",
+        "conditionNotMet",
+        "rateLimitExceeded",
+        "quotaExceeded",
+        "invalidAttendeeEmail",
+        "timeRangeEmpty",
+        "badRequest",
+        "forbidden",
+        "invalidOrganizer",
+        "invalidRecurrence",
+        "backendError",
+        "required",
+        "deleted",
+    }
+    if code:
+        return (
+            "HTTP "
+            + code[1]
+            + (" / " + reason[1] if reason and reason[1] in known else "")
+        )
+    for phrase, label in [
+        ("every guest", "Guest mismatch"),
+        ("different organizer", "Organizer mismatch"),
+        ("existing event label", "Label mismatch"),
+        ("record and color", "Record or color mismatch"),
+        ("Event color changed", "Concurrent color change"),
+        ("ETag", "Missing version"),
+        ("identity or cancellation", "Changed or cancelled event"),
+    ]:
+        if phrase in msg:
+            return label
+    return "Verification error" if item.get("stage") == "verify" else "Other error"
+
+
+def summarize_errors(unresolved):
+    counts = Counter()
+    if unresolved:
+        data = json.loads(Path("failed-events.json").read_bytes())
+        if not isinstance(data, list):
+            raise ValueError()
+        counts.update(category(x) for x in data)
+    else:
+        for line in read_history().splitlines():
+            try:
+                counts[category(json.loads(line))] += 1
+            except (ValueError, RecursionError):
+                counts["Incomplete or unreadable entry"] += 1
+    for label, n in counts.most_common():
+        print(f"{n:6}  {label}")
+    print(
+        f"{sum(counts.values()):6}  "
+        + (
+            "Unresolved in last completed apply/verify"
+            if unresolved
+            else "Total log entries across runs"
+        )
+    )
+    if PENDING.exists():
+        print("A pending write may not yet be reflected in the log.")
+
+
+def preview(rows, notes, problems, tz):
+    esc = html.escape
+
+    def chip(c):
+        return f'<i style="background:{c}"></i>{c}' if c else "<b>Missing</b>"
+
+    total = sum(len(r["events"]) for r in rows)
+    page = """<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Calendar import review</title><style>body{font:16px/1.55 system-ui;margin:6vh auto;padding:0 4%;max-width:980px;color:#192b39}
+    table{width:100%;text-align:left;border-collapse:collapse}th,td{padding:14px 8px;border-bottom:1px solid #dae3eb}
+    th{background:#f0f6f8}i{display:inline-block;width:20px;height:20px;border-radius:50%;margin-right:8px;vertical-align:middle;border:1px solid #0002}
+    b{color:#a03021}small{color:#506876}h1{letter-spacing:-1px;margin:0}section{overflow:auto}</style>
+    <small>LOCAL PREVIEW &nbsp; / &nbsp; APPLE TO GOOGLE</small><h1>Calendar import review</h1>"""
+    page += f"<p>{len(rows)} calendars · {total} Google event records · {esc(tz)}</p>"
+    page += "<section><table><tr><th>Source / Google label</th><th>Apple</th><th>Google</th><th>Records</th><th>Series</th></tr>"
+    for r in rows:
+        label = r["label"]
+        events = r["events"]
+        count = sum("recurrence" in e for e in events)
+        print(
+            r["file"],
+            label["backgroundColor"] or "MISSING",
+            len(events),
+            "records,",
+            count,
+            "series",
+        )
+        page += f"<tr><td>{esc(label['name'])}<br><small>{esc(r['file'])}</small></td><td>{chip(r['apple'])}</td><td>{chip(label['backgroundColor'])}</td><td>{len(events)}</td><td>{count}</td></tr>"
+    page += "</table></section><p>Each series counts once. Edited occurrences count separately. To change a Google color, edit colors.json and run the preview again.</p>"
+    if problems:
+        page += "<h2><b>Resolve before import</b></h2>"
+    for p in problems:
+        page += "<p>" + esc(p) + "</p>"
+    if notes:
+        page += "<h2>Items to review</h2>"
+    for k, v in notes.items():
+        page += f"<p>{esc(k)} · {v}</p>"
+    page += "<p>These are independent copies. Copied meetings include exported guests and organizer when available. Live invitation updates and attachments do not transfer. Check reminders and recurring exceptions before switching.</p></html>"
+    Path("preview.html").write_text(page, encoding="utf8")
+    print(f"{total} planned records. See preview.html for details.")
+    for k, v in notes.items():
+        print(k, v)
+    print(f"{len(problems)} blocking issues. Series details in series-review.json.")
+    for p in problems:
+        print("BLOCKED:", p)
+
+
+class StaleVersion(RuntimeError):
+    """A conditional Google write returned HTTP 412."""
+
+
+def recolor_event(api, path, old, label):
+    current = old
+    for attempt in range(3):
+        if current.get("eventLabelId") == label:
+            return False
+        if not current.get("etag"):
+            raise ValueError("Missing event ETag; refusing to edit existing event.")
+        try:
+            result = api.request(
+                path,
+                body={"eventLabelId": label},
+                method="PATCH",
+                etag=current["etag"],
+                eventLabelVersion=1,
+                sendUpdates="none",
+            )
+        except StaleVersion as exc:
+            time.sleep(0.4 * (attempt + 1))
+            fresh = api.request(path)
+            if (
+                fresh.get("status") == "cancelled"
+                or any(
+                    fresh.get(k) != old.get(k)
+                    for k in ("id", "iCalUID", "recurringEventId")
+                )
+                or occurrence(fresh) != occurrence(old)
+            ):
+                raise RuntimeError(
+                    "Event identity or cancellation changed during recolor. Inspect "
+                    + old["id"]
+                ) from exc
+            if fresh.get("eventLabelId") == label:
+                return False
+            if any(fresh.get(k) != old.get(k) for k in ("eventLabelId", "colorId")):
+                raise RuntimeError(
+                    "Event color changed during import. Inspect " + old["id"]
+                ) from exc
+            current = fresh
+            continue
+        if result.get("eventLabelId") != label:
+            raise RuntimeError(
+                "Google failed to return the expected existing-event label."
+            )
+        return True
+    raise RuntimeError(
+        "Repeated HTTP 412 during event recolor after refreshing the version. Event ID "
+        + old["id"]
+    )
+
+
+def update_labels(api, path, cal, rows):
+    initial = cal.get("labelProperties", {}).get("eventLabels", [])
+    for attempt in range(3):
+        merged = merged_labels(cal, rows)
+        old = cal.get("labelProperties", {}).get("eventLabels", [])
+        if old == merged:
+            return merged
+        if old != initial:
+            raise RuntimeError(
+                "Calendar labels changed concurrently. Review them before resuming."
+            )
+        if not cal.get("etag"):
+            raise ValueError(
+                "Missing calendar ETag; refusing to overwrite existing labels."
+            )
+        try:
+            api.request(
+                path,
+                body={"labelProperties": {"eventLabels": merged}},
+                method="PATCH",
+                etag=cal["etag"],
+            )
+            return merged
+        except StaleVersion:
+            time.sleep(0.4 * (attempt + 1))
+            fresh = api.request(path)
+            if fresh.get("id") != cal.get("id"):
+                raise RuntimeError("Calendar identity changed during label update.")
+            cal = fresh
+    raise RuntimeError("Repeated HTTP 412 during calendar label update.")
+
+
+class Google:
+    def __init__(self):
+        from google.auth.transport.requests import AuthorizedSession
+        from google_auth_oauthlib.flow import InstalledAppFlow
+
+        flow = InstalledAppFlow.from_client_secrets_file(
+            "credentials.json", scopes=SCOPES
+        )
+        creds = flow.run_local_server(
+            host="127.0.0.1", port=0, prompt="select_account", timeout_seconds=300
+        )
+        self.session = AuthorizedSession(creds)
+
+    def request(self, path="", body=None, *, method=None, etag=None, **params):
+        import requests
+
+        for attempt in range(6):
+            try:
+                res = self.session.request(
+                    method or ("POST" if body else "GET"),
+                    API + path,
+                    params=params,
+                    headers={"If-Match": etag} if etag else {},
+                    json=body,
+                    timeout=60,
+                )
+            except (requests.Timeout, requests.ConnectionError):
+                if (
+                    path.endswith("/import")
+                    or method == "PATCH"
+                    or not path
+                    or attempt == 5
+                ):
+                    raise
+            else:
+                if res.status_code == 412:
+                    if method == "PATCH" and etag:
+                        raise StaleVersion("Google HTTP 412 on conditional patch")
+                    operation = (
+                        "meeting import"
+                        if path.endswith("/import")
+                        else ("event insertion" if body else "read")
+                    )
+                    raise RuntimeError(
+                        "Google HTTP 412 during "
+                        + operation
+                        + " (no If-Match header). "
+                        + res.text[:480]
+                    )
+                if res.ok:
+                    return res.json()
+                if (
+                    res.status_code == 409
+                    and path.endswith("/events")
+                    and body
+                    and method != "PATCH"
+                ):
+                    return self.request(path + "/" + body["id"])
+                detail = res.text[:480]
+                if (
+                    res.status_code in (401, 429)
+                    or res.status_code >= 500
+                    or (
+                        res.status_code == 403
+                        and not any(
+                            reason in res.text
+                            for reason in (
+                                "forbiddenForNonOrganizer",
+                                "eventTypeRestriction",
+                                "lockedEvent",
+                                "privateExtendedProperty",
+                            )
+                        )
+                    )
+                ):
+                    if (
+                        res.status_code == 401
+                        or attempt == 5
+                        or path.endswith("/import")
+                        or method == "PATCH"
+                        or (
+                            res.status_code == 403
+                            and "ratelimit" not in res.text.lower()
+                        )
+                    ):
+                        raise SystemFailure(f"Google HTTP {res.status_code} {detail}")
+                if res.status_code == 400 and "eventTypeRestriction" in res.text:
+                    op = (
+                        "meeting import"
+                        if path.endswith("/import")
+                        else (
+                            "event insertion"
+                            if path.endswith("/events")
+                            else (
+                                "event label update"
+                                if "/events/" in path
+                                else "calendar metadata update"
+                            )
+                        )
+                    )
+                    raise RuntimeError(f"Google HTTP 400 during {op}: {detail}")
+                if (
+                    not (
+                        res.status_code in (429, 500, 502, 503, 504)
+                        or (res.status_code == 403 and "ratelimit" in detail.lower())
+                    )
+                    or path.endswith("/import")
+                    or method == "PATCH"
+                    or not path
+                    or attempt == 5
+                ):
+                    raise RuntimeError(f"Google HTTP {res.status_code} {detail}")
+            time.sleep(2**attempt)
+        raise RuntimeError("Google unavailable")
+
+
+def inventory(api, path):
+    params = {
+        "maxResults": 2500,
+        "singleEvents": "false",
+        "showDeleted": "false",
+        "fields": "nextPageToken,items(id,eventType,eventLabelId,colorId,status,extendedProperties,iCalUID,originalStartTime,recurringEventId,etag,attendees(email,responseStatus),organizer(email))",
+    }
+    found = {}
+    while True:
+        data = api.request(path, **params)
+        for e in data.get("items", []):
+            key = inventory_key(e)
+            if key in found and found[key]["id"] != e["id"]:
+                raise ValueError("Duplicate migration identity in destination")
+            found[key] = e
+        if not data.get("nextPageToken"):
+            return found
+        params["pageToken"] = data["nextPageToken"]
+
+
+def check(expected, actual):
+    if (
+        not actual
+        or actual.get("status") == "cancelled"
+        or inventory_key(actual) != expected["id"]
+        or actual.get("eventLabelId") != expected["eventLabelId"]
+        or actual.get("extendedProperties", {}).get("private", {}).get("appleSource")
+        != expected["extendedProperties"]["private"]["appleSource"]
+    ):
+        raise RuntimeError(
+            "Could not verify record and color for "
+            + expected["id"]
+            + ". Inspect Google Calendar before continuing."
+        )
+
+    if expected.get("iCalUID"):
+        if actual.get("iCalUID") != expected["iCalUID"]:
+            raise RuntimeError(
+                "Existing copy predates participant support. Inspect it before resuming."
+            )
+        guests = {g.get("email", "").casefold(): g for g in actual.get("attendees", [])}
+        for guest in expected.get("attendees", []):
+            found = guests.get(guest["email"].casefold())
+            if not found:
+                raise RuntimeError(
+                    "Google did not return every guest for " + expected["id"]
+                )
+            if found.get("responseStatus", "needsAction") != guest["responseStatus"]:
+                print("RSVP differs in Google for", expected["id"])
+        if (
+            "organizer" in expected
+            and actual.get("organizer", {}).get("email", "").casefold()
+            != expected["organizer"]["email"].casefold()
+        ):
+            raise RuntimeError(
+                "Google returned a different organizer for " + expected["id"]
+            )
+
+
+def occurrence(event):
+    original = event.get("originalStartTime")
+    if not original:
+        return "master"
+    if "date" in original:
+        return original["date"].replace("-", "")
+    return stamp(datetime.fromisoformat(original["dateTime"].replace("Z", "+00:00")))
+
+
+def merged_labels(cal, rows):
+    existing = cal.get("labelProperties", {}).get("eventLabels", [])
+    merged = [dict(item) for item in existing]
+    by_id = {item["id"]: item for item in merged}
+    names = {item.get("name", "").casefold() for item in merged}
+    for row in rows:
+        label = row["label"]
+        if label["id"] in by_id:
+            old = by_id[label["id"]]
+            if old.get("backgroundColor", "").upper() != label["backgroundColor"]:
+                raise ValueError(
+                    "Existing migration label has a different color: " + label["name"]
+                )
+            continue
+        label = dict(label)
+        base = label["name"]
+        n = 1
+        while label["name"].casefold() in names:
+            n += 1
+            label["name"] = base[:44] + f" ({n})"
+        names.add(label["name"].casefold())
+        merged.append(label)
+    if len(merged) > 200:
+        raise ValueError(
+            "Existing and new labels together exceed Google's 200-label limit."
+        )
+    return merged
+
+
+def prepare_actions(
+    rows,
+    existing,
+    primary_source,
+    *,
+    audit=False,
+    reviewed=None,
+    approved=None,
+    review_new=None,
+):
+    native = defaultdict(list)
+    for item in existing.values():
+        if item.get("status") == "cancelled" or not item.get("iCalUID"):
+            continue
+        native[digest(item["iCalUID"])].append(item)
+    actions = {}
+    issues = []
+    counts = Counter()
+    for row in rows:
+        primary = row["file"] == primary_source
+        for event in row["events"]:
+            private = event["extendedProperties"]["private"]
+            eid = event["id"]
+            key = private["sourceOccurrence"]
+            matches = native.get(private["sourceUIDHash"], [])
+            reason = None
+            if eid in existing:
+                try:
+                    check(event, existing[eid])
+                except RuntimeError:
+                    if audit:
+                        reason = "existing copy failed verification"
+                    else:
+                        # Never reinsert an existing record that failed validation.
+                        actions[eid] = ("review", eid)
+                else:
+                    actions[eid] = ("copied", eid)
+            elif primary:
+                exact = [item for item in matches if occurrence(item) == key]
+                if len(exact) == 1:
+                    action = (
+                        "preserve"
+                        if exact[0].get("eventType") == "fromGmail"
+                        else "recolor"
+                    )
+                    actions[eid] = (action, exact[0]["id"])
+                elif len(exact) > 1:
+                    reason = "multiple exact primary matches"
+                elif not matches:
+                    reason = "primary UID absent"
+                elif key == "master":
+                    reason = "primary UID found without matching master"
+                else:
+                    reason = "primary UID found without matching occurrence"
+            elif matches:
+                reason = "other source overlaps a primary UID"
+            else:
+                actions[eid] = ("insert", eid)
+            if reason:
+                counts[reason] += 1
+                issues.append(
+                    {
+                        "file": row["file"],
+                        "record": eid,
+                        "summary": event["summary"],
+                        "start": event["start"],
+                        "reason": reason,
+                        "source_occurrence": key,
+                        "same_uid_count": len(matches),
+                        "google_occurrences": [occurrence(m) for m in matches],
+                    }
+                )
+    save(Path("matching-review.json"), issues)
+    totals = Counter(action for action, _ in actions.values())
+    print("Matching summary")
+    print(
+        f"Primary export records: {sum(len(r['events']) for r in rows if r['file'] == primary_source)}"
+    )
+    print(f"Exact primary matches: {totals['recolor'] + totals['preserve']}")
+    print(f"Existing Gmail-generated events left unchanged: {totals['preserve']}")
+    print(f"New records: {totals['insert']}; already imported: {totals['copied']}")
+    for reason, n in sorted(counts.items()):
+        print(f"{reason}: {n}")
+    print(f"Unresolved records: {len(issues)}")
+    if reviewed is not None:
+        expected = {item["record"]: digest(item) for item in reviewed}
+        approved = approved if approved is not None else {}
+        if set(expected).intersection(approved):
+            raise ValueError("Duplicate excluded records. No Google changes made.")
+        expected.update(approved)
+        current = {item["record"]: digest(item) for item in issues}
+        if any(current.get(key) != value for key, value in expected.items()):
+            raise ValueError(
+                "Matching issues changed. A previous exclusion changed or disappeared. Inspect matching-review.json. No Google changes made."
+            )
+        additions = [item for item in issues if item["record"] not in expected]
+        if additions:
+            if review_new is None or any(
+                item["reason"] != "primary UID absent" for item in additions
+            ):
+                raise ValueError(
+                    "Matching issues changed. Inspect matching-review.json. Only new missing primary records can be approved with --review-new. No Google changes made."
+                )
+            if not review_new(additions):
+                raise ValueError("New exclusions declined. No Google changes made.")
+            approved.update({item["record"]: digest(item) for item in additions})
+        print(
+            f"Excluding {len(issues)} reviewed records from this run and its verification."
+        )
+    if issues:
+        print("Keep matching-review.json private. It contains event titles and dates.")
+        if not audit and reviewed is None:
+            raise ValueError(
+                "Resolve matching issues before import. No Google changes made."
+            )
+    return actions
+
+
+def missing_owner(event, owner):
+    if "iCalUID" not in event:
+        return False
+    people = [event.get("organizer", {}), *event.get("attendees", [])]
+    return all(
+        p.get("email", "").strip().casefold() != owner.casefold() for p in people
+    )
+
+
+def include_calendar_owner(event, owner):
+    # Build a separate upload body so earlier destination.json fingerprints remain valid.
+    if not missing_owner(event, owner):
+        return event
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+", owner):
+        raise ValueError("Primary calendar ID is not an email address.")
+    return {
+        **event,
+        "attendees": [
+            *event.get("attendees", []),
+            {"email": owner, "responseStatus": "needsAction"},
+        ],
+    }
+
+
+def upload(
+    api,
+    rows,
+    tz,
+    primary_source,
+    mode,
+    confirm=None,
+    skip_reviewed=False,
+    include_owner=False,
+    review_new=None,
+):
+    cal = api.request("/primary")
+    calendar_id = cal["id"]
+    if primary_source is not None and primary_source not in {r["file"] for r in rows}:
+        raise ValueError("--primary-source must match an export filename exactly.")
+    fingerprint = digest(["primary-v2", tz, primary_source, rows])
+    reviewed = None
+    if skip_reviewed:
+        reviewed = json.loads(Path("skip-reviewed.json").read_text("utf8"))
+        if not isinstance(reviewed, list) or not reviewed:
+            raise ValueError(
+                "Expected a nonempty copy of matching-review.json in skip-reviewed.json"
+            )
+        fingerprint = digest([fingerprint, reviewed])
+    state = {"plan": fingerprint, "id": calendar_id}
+    approved = {}
+    if review_new is not None and (
+        not STATE.exists() or not skip_reviewed or mode != "apply"
+    ):
+        raise ValueError(
+            "--review-new requires a previously confirmed apply or sample and apply --skip-reviewed."
+        )
+    if STATE.exists():
+        saved = json.loads(STATE.read_text("utf8"))
+        approved = saved.pop("additional_exclusions", {})
+        if (
+            saved != state
+            or not isinstance(approved, dict)
+            or (approved and not skip_reviewed)
+        ):
+            raise ValueError(
+                "Destination account or import plan changed (or state is from the old script). Use the original account and inputs; do not reuse old secondary-calendar state."
+            )
+    elif mode == "verify":
+        raise ValueError("No destination to verify")
+    path = "/" + quote(calendar_id, safe="")
+    events_path = path + "/events"
+    existing = inventory(api, events_path)
+    print(f"Primary calendar: {cal.get('summary', '')} ({calendar_id})")
+    actions = prepare_actions(
+        rows,
+        existing,
+        primary_source,
+        audit=mode == "audit",
+        reviewed=reviewed,
+        approved=approved,
+        review_new=review_new,
+    )
+    if mode == "audit":
+        print("Read-only audit finished. No Google changes made.")
+        return
+    merged = merged_labels(cal, rows)
+    target = []
+    for row in rows:
+        eligible = [e for e in row["events"] if e["id"] in actions]
+        if mode == "sample":
+            eligible = sorted(eligible, key=lambda e: not bool(e.get("attendees")))[:1]
+        target.extend(eligible)
+    if not target:
+        raise ValueError("No eligible records. No Google changes made.")
+    counts = Counter(actions[e["id"]][0] for e in target)
+    print(
+        f"Selected records: {counts['insert']} new, {counts['recolor']} existing to check/recolor, {counts['copied']} already copied."
+    )
+    if counts["preserve"]:
+        print(
+            f"Keeping {counts['preserve']} Gmail-generated events in place with their existing colors and privacy settings."
+        )
+    owner_count = sum(
+        actions[e["id"]][0] == "insert" and missing_owner(e, calendar_id)
+        for e in target
+    )
+    if owner_count and mode != "verify":
+        if not include_owner:
+            raise ValueError(
+                f"{owner_count} selected meeting copies lack the calendar owner. Use --include-owner to add the owner as an attendee with no RSVP. No Google changes made in this run."
+            )
+        print(
+            f"Adding {calendar_id} as an unanswered attendee to {owner_count} new meeting copies."
+        )
+        target = [
+            include_calendar_owner(e, calendar_id)
+            if actions[e["id"]][0] == "insert"
+            else e
+            for e in target
+        ]
+    if mode != "verify":
+        if confirm is not None and not confirm(calendar_id):
+            print("Cancelled. No changes made.")
+            return
+        if approved:
+            state["additional_exclusions"] = approved
+        save(STATE, state)
+        merged = update_labels(api, path, cal, rows)
+        cal = api.request(path)
+    remote = {l["id"]: l for l in cal.get("labelProperties", {}).get("eventLabels", [])}
+    for label in merged:
+        actual = remote.get(label["id"], {})
+        if actual.get("backgroundColor", "").upper() != label.get(
+            "backgroundColor", ""
+        ).upper() or actual.get("name") != label.get("name"):
+            raise ValueError("Google did not return the expected labels.")
+    run_events(api, events_path, existing, target, actions, mode)
+
+
+class SystemFailure(RuntimeError):
+    pass
+
+
+class CompletedWithFailures(RuntimeError):
+    pass
+
+
+class Progress:
+    def __init__(self, total):
+        self.total = total
+        self.start = time.monotonic()
+        self.tty = sys.stderr.isatty()
+        self.last = -1
+
+    def show(self, done, errors):
+        now = time.monotonic()
+        if done not in (0, self.total):
+            if self.tty and now - self.last < 0.4:
+                return
+            if not self.tty and done % 100:
+                return
+        self.last = now
+        fraction = done / self.total
+        eta = "calculating"
+        if done:
+            seconds = round((now - self.start) * (self.total - done) / done)
+            eta = f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
+        bars = int(fraction * 18)
+        line = f"[{'#' * bars}{'-' * (18 - bars)}] {fraction:5.1%} {done}/{self.total} ETA {eta} errors {errors}"
+        print(
+            ("\r" if self.tty else "") + line,
+            file=sys.stderr,
+            flush=True,
+            end="" if self.tty and done < self.total else "\n",
+        )
+
+
+def failure(event, action, stage, exc):
+    return {
+        "record": event["id"],
+        "file": event["extendedProperties"]["private"]["appleSource"],
+        "summary": event["summary"],
+        "start": event["start"],
+        "operation": action,
+        "stage": stage,
+        "error": str(exc)[:1200],
+    }
+
+
+def run_events(api, events_path, existing, target, actions, mode):
+    pending = []
+    for event in target:
+        action, eid = actions[event["id"]]
+        if mode != "verify" and (
+            action == "insert"
+            or (
+                action == "recolor"
+                and existing[eid].get("eventLabelId") != event["eventLabelId"]
+            )
+        ):
+            pending.append(event)
+    added = recolored = 0
+    errors = {}
+    run_id = uuid.uuid4().hex
+
+    def record(event, action, stage, exc):
+        entry = failure(event, action, stage, exc)
+        if event["id"] in errors:
+            errors[event["id"]]["verification_error"] = entry["error"]
+            return
+        errors[event["id"]] = entry
+        append_error(dict(entry, run=run_id, time=datetime.now(UTC).isoformat()))
+
+    if pending:
+        print(
+            "Progress counts pending writes only. Final verification follows.",
+            flush=True,
+        )
+        progress = Progress(len(pending))
+        progress.show(0, 0)
+    for index, event in enumerate(pending, 1):
+        action, eid = actions[event["id"]]
+        try:
+            if action == "recolor":
+                if recolor_event(
+                    api,
+                    events_path + "/" + quote(eid, safe=""),
+                    existing[eid],
+                    event["eventLabelId"],
+                ):
+                    recolored += 1
+            else:
+                if "iCalUID" in event:
+                    payload = {k: v for k, v in event.items() if k != "id"}
+                    result = api.request(
+                        events_path + "/import", body=payload, eventLabelVersion=1
+                    )
+                else:
+                    result = api.request(
+                        events_path, body=event, eventLabelVersion=1, sendUpdates="none"
+                    )
+                check(event, result)
+                added += 1
+        except SystemFailure:
+            raise
+        except (RuntimeError, ValueError) as exc:
+            record(event, action, "write", exc)
+        time.sleep(0.25)
+        progress.show(index, len(errors))
+    print(f"Verifying {len(target)} selected records against Google...", flush=True)
+    final = inventory(api, events_path) if pending else existing
+    for event in target:
+        action, eid = actions[event["id"]]
+        actual = final.get(eid)
+        try:
+            if action == "preserve":
+                if (
+                    not actual
+                    or actual.get("eventType") != "fromGmail"
+                    or actual.get("status") == "cancelled"
+                    or actual.get("iCalUID") != existing[eid].get("iCalUID")
+                ):
+                    raise RuntimeError("Could not verify preserved Gmail event")
+            elif action == "recolor":
+                if (
+                    not actual
+                    or actual.get("status") == "cancelled"
+                    or actual.get("eventLabelId") != event["eventLabelId"]
+                ):
+                    raise RuntimeError("Could not verify existing event label")
+            else:
+                check(event, actual)
+        except (RuntimeError, ValueError) as exc:
+            record(event, action, "verify", exc)
+        else:
+            errors.pop(event["id"], None)
+    report = Path("sample-failures.json" if mode == "sample" else "failed-events.json")
+    save(report, list(errors.values()))
+    print(
+        f"Added {added}, recolored {recolored}. Verified {len(target) - len(errors)}/{len(target)} including unchanged Gmail events. Unresolved: {len(errors)}."
+    )
+    if errors:
+        raise CompletedWithFailures(
+            f"Finished with {len(errors)} unresolved records. See {report} locally. Run python merge.py errors for counts."
+        )
+
+
+def main():
+    os.umask(0o077)
+    if sys.argv[1:2] == ["errors"]:
+        p = argparse.ArgumentParser(
+            description="Local counts only. No Google connection."
+        )
+        p.add_argument("mode", choices=["errors"])
+        p.add_argument("--unresolved", action="store_true")
+        args = p.parse_args()
+        try:
+            summarize_errors(args.unresolved)
+        except Exception:
+            raise SystemExit(
+                "Could not read the local report. No raw details printed."
+            ) from None
+        return
+    with single_writer():
+        migrate()
+
+
+def migrate():
+    p = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="For local error counts run python merge.py errors [--unresolved].",
+    )
+    p.add_argument(
+        "mode",
+        choices=["preview", "audit", "sample", "apply", "verify"],
+        nargs="?",
+        default="preview",
+    )
+    p.add_argument(
+        "--tz",
+        required=True,
+        help="IANA time zone for floating times; destination settings are unchanged",
+    )
+    p.add_argument("--folder", type=Path, default=Path("exports"))
+    source = p.add_mutually_exclusive_group()
+    source.add_argument(
+        "--primary-source", help="Filename of export of destination primary calendar"
+    )
+    source.add_argument(
+        "--primary-not-exported",
+        action="store_true",
+        help="Confirm destination primary calendar is not among the exports",
+    )
+    p.add_argument(
+        "--skip-reviewed",
+        action="store_true",
+        help="Exclude only the exact issues saved in skip-reviewed.json",
+    )
+    p.add_argument(
+        "--include-owner",
+        action="store_true",
+        help="Add the primary email as an unanswered attendee to new meeting copies where absent",
+    )
+    p.add_argument(
+        "--review-new",
+        action="store_true",
+        help="Review additional absent primary records on a resumed apply --skip-reviewed",
+    )
+    args = p.parse_args()
+    if args.review_new and (args.mode != "apply" or not args.skip_reviewed):
+        p.error("--review-new requires apply --skip-reviewed")
+    rows, notes, problems = plan(args.folder, args.tz)
+    preview(rows, notes, problems, args.tz)
+    if problems:
+        raise SystemExit(2)
+    if args.mode == "preview":
+        print("Offline preview only. No Google connection.")
+        return
+    if not args.primary_source and not args.primary_not_exported:
+        p.error(
+            "Specify --primary-source FILENAME or --primary-not-exported for online runs."
+        )
+    if args.mode == "sample":
+        print(
+            "One record per source with eligible records. This may include a whole series."
+        )
+
+    def review_new(items):
+        print("Additional missing primary records (private details follow):")
+        for item in items:
+            start = item["start"]
+            print(
+                repr(item["summary"]),
+                repr(start.get("dateTime", start.get("date"))),
+                repr(item["file"]),
+            )
+        return (
+            input(
+                f"Type SKIP {len(items)} to exclude these records, or press Return to cancel: "
+            )
+            == f"SKIP {len(items)}"
+        )
+
+    def confirm(calendar_id):
+        return (
+            input(
+                f"Review the account, counts and preview.html. Type IMPORT to write to {calendar_id}: "
+            )
+            == "IMPORT"
+        )
+
+    upload(
+        Google(),
+        rows,
+        args.tz,
+        args.primary_source,
+        args.mode,
+        confirm=confirm,
+        skip_reviewed=args.skip_reviewed,
+        include_owner=args.include_owner,
+        review_new=review_new if args.review_new else None,
+    )
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except CompletedWithFailures as exc:
+        print(exc, file=sys.stderr)
+        sys.exit(3)
+    except (Exception, KeyboardInterrupt) as exc:
+        sys.exit("Stopped. Keep destination.json to resume. " + str(exc))

@@ -1,0 +1,883 @@
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import merge
+
+TZ = "America/Los_Angeles"
+
+
+def calendar(text, color="#38a09bFF"):
+    return (
+        "BEGIN:VCALENDAR\nVERSION:2.0\nX-WR-CALNAME:Friends & Family\n"
+        + ("X-APPLE-CALENDAR-COLOR:" + color + "\n" if color else "")
+        + text
+        + "END:VCALENDAR\n"
+    )
+
+
+a = calendar("""BEGIN:VEVENT
+UID:one
+SUMMARY:Dinner
+DTSTART;TZID=America/Los_Angeles:20261025T180000
+DTEND;TZID=America/Los_Angeles:20261025T190000
+RRULE:FREQ=WEEKLY;COUNT=9
+EXDATE;TZID=America/Los_Angeles:20261115T180000
+ATTENDEE:mailto:nobody@example.com
+BEGIN:VALARM
+ACTION:DISPLAY
+TRIGGER:-PT15M
+DESCRIPTION:Reminder
+END:VALARM
+END:VEVENT
+BEGIN:VEVENT
+UID:one
+RECURRENCE-ID;TZID=America/Los_Angeles:20261101T180000
+DTSTART;TZID=America/Los_Angeles:20261101T190000
+DTEND;TZID=America/Los_Angeles:20261101T200000
+END:VEVENT
+BEGIN:VEVENT
+UID:one
+RECURRENCE-ID;TZID=America/Los_Angeles:20261108T180000
+STATUS:CANCELLED
+END:VEVENT
+""")
+b = calendar(
+    """BEGIN:VEVENT
+UID:one
+SUMMARY:Trip
+DTSTART;VALUE=DATE:20261123
+DTEND;VALUE=DATE:20261126
+END:VEVENT
+BEGIN:VEVENT
+UID:two
+SUMMARY:Lunch
+DTSTART:20261210T120000
+DURATION:PT45M
+END:VEVENT
+""",
+    "#E43370",
+)
+
+
+class Fake:
+    def __init__(self):
+        self.cal = {
+            "id": "mock@example.org",
+            "summary": "Original",
+            "timeZone": "Europe/Paris",
+            "etag": "calendar-etag",
+            "labelProperties": {
+                "eventLabels": [
+                    {
+                        "id": "existing",
+                        "name": "Friends & Family",
+                        "backgroundColor": "#111111",
+                    }
+                ]
+            },
+        }
+        self.events = {}
+        self.writes = []
+
+    def request(self, path="", body=None, *, method=None, etag=None, **params):
+        assert path
+        if body:
+            self.writes.append((path, method, body))
+        if path in ("/primary", "/mock%40example.org"):
+            if body:
+                assert method == "PATCH" and etag == self.cal["etag"]
+                assert set(body) == {"labelProperties"}
+                self.cal.update(body)
+            return self.cal
+        if path.endswith("/events/import"):
+            assert "id" not in body and params == {"eventLabelVersion": 1}
+            assert body["iCalUID"].endswith("@tavicalendar.invalid")
+            key = "google" + str(len(self.events))
+            self.events[key] = {"id": key, **body}
+            return self.events[key]
+        if not path.endswith("/events"):
+            assert method == "PATCH" and etag == "event-etag"
+            assert set(body) == {"eventLabelId"}
+            assert params == dict(eventLabelVersion=1, sendUpdates="none")
+            event = self.events[path.split("/")[-1]]
+            event.update(body)
+            return event
+        if body:
+            assert body["id"] not in self.events
+            assert params == dict(eventLabelVersion=1, sendUpdates="none")
+            self.events[body["id"]] = dict(body)
+            return body
+        return {"items": list(self.events.values())}
+
+
+class Tests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(temp.name)
+        Path("a.ics").write_text(a)
+        Path("b.ics").write_text(b)
+
+    def rows(self):
+        rows, notes, errors = merge.plan(Path("."), TZ)
+        self.assertEqual(errors, [])
+        return rows
+
+    def test_recurrence(self):
+        master, moved = self.rows()[0]["events"]
+        self.assertEqual(
+            master["recurrence"],
+            [
+                "RRULE:FREQ=WEEKLY;COUNT=9",
+                "EXDATE:20261102T020000Z,20261109T020000Z,20261116T020000Z",
+            ],
+        )
+        self.assertEqual(moved["start"]["dateTime"], "2026-11-01T19:00:00-08:00")
+        self.assertEqual(master["start"]["dateTime"], "2026-10-25T18:00:00-07:00")
+        self.assertEqual(moved["summary"], "Dinner")
+        self.assertEqual(master["reminders"]["overrides"][0]["minutes"], 15)
+        self.assertEqual(master["attendees"], moved["attendees"])
+        self.assertEqual(master["attendees"][0]["email"], "nobody@example.com")
+
+    def test_colors(self):
+        r = self.rows()
+        self.assertEqual(
+            [x["label"]["backgroundColor"] for x in r], ["#38A09B", "#E43370"]
+        )
+        self.assertNotEqual(r[0]["label"]["id"], r[1]["label"]["id"])
+        for row in r:
+            for e in row["events"]:
+                self.assertEqual(e["eventLabelId"], row["label"]["id"])
+        self.assertEqual(len({e["id"] for row in r for e in row["events"]}), 4)
+
+    def test_dates(self):
+        trip, lunch = self.rows()[1]["events"]
+        self.assertEqual(trip["end"], {"date": "2026-11-26"})
+        self.assertEqual(lunch["end"]["dateTime"], "2026-12-10T12:45:00-08:00")
+
+    def test_missing_color(self):
+        Path("a.ics").write_text(a.replace("#38a09bFF", "invalid"))
+        r, n, err = merge.plan(Path("."), TZ)
+        self.assertTrue(err)
+        merge.preview(r, n, err, TZ)
+        self.assertIn("Missing", Path("preview.html").read_text())
+        merge.save(merge.COLORS, {"a.ics": "#abcdef"})
+        self.assertEqual(self.rows()[0]["label"]["backgroundColor"], "#ABCDEF")
+
+    def test_range(self):
+        Path("a.ics").write_text(
+            a.replace("RECURRENCE-ID;", "RECURRENCE-ID;RANGE=THISANDFUTURE;")
+        )
+        self.assertTrue(merge.plan(Path("."), TZ)[2])
+
+    @patch("merge.time.sleep")
+    def test_resume(self, sleep):
+        api = Fake()
+        for mode, n in [("sample", 2), ("apply", 4), ("apply", 4), ("verify", 4)]:
+            merge.upload(api, self.rows(), TZ, None, mode, include_owner=True)
+            self.assertEqual(len(api.events), n)
+        with self.assertRaises(ValueError):
+            merge.upload(api, self.rows(), "UTC", None, "apply", include_owner=True)
+        next(iter(api.events.values()))["eventLabelId"] = "wrong"
+        with self.assertRaises(RuntimeError):
+            merge.upload(api, self.rows(), TZ, None, "verify", include_owner=True)
+
+    @patch("merge.time.sleep")
+    def test_primary_recolor(self, sleep):
+        # Make the second file's UID distinct to avoid ambiguous cross-calendar duplicates.
+        Path("b.ics").write_text(b.replace("UID:one", "UID:trip"))
+        api = Fake()
+        api.events["native"] = {
+            "id": "native",
+            "iCalUID": "one",
+            "etag": "event-etag",
+            "summary": "Existing invitation",
+            "attendees": [{"email": "friend@example.org"}],
+        }
+        api.events["exception"] = {
+            "id": "exception",
+            "iCalUID": "one",
+            "etag": "event-etag",
+            "originalStartTime": {"dateTime": "2026-11-01T18:00:00-08:00"},
+        }
+        api.events["unrelated"] = {
+            "id": "unrelated",
+            "iCalUID": "other",
+            "eventLabelId": "existing",
+        }
+        rows = self.rows()
+        merge.upload(api, rows, TZ, "a.ics", "apply", include_owner=True)
+        self.assertEqual(len(api.events), 5)
+        self.assertEqual(api.events["native"]["summary"], "Existing invitation")
+        self.assertEqual(
+            api.events["native"]["attendees"], [{"email": "friend@example.org"}]
+        )
+        self.assertEqual(api.events["native"]["eventLabelId"], rows[0]["label"]["id"])
+        self.assertEqual(
+            api.events["exception"]["eventLabelId"], rows[0]["label"]["id"]
+        )
+        self.assertEqual(api.events["unrelated"]["eventLabelId"], "existing")
+        self.assertEqual(api.cal["summary"], "Original")
+        self.assertEqual(api.cal["timeZone"], "Europe/Paris")
+        labels = api.cal["labelProperties"]["eventLabels"]
+        self.assertEqual(labels[0]["id"], "existing")
+        self.assertEqual(len({x["name"] for x in labels}), 3)
+        before = len(api.writes)
+        merge.upload(api, rows, TZ, "a.ics", "apply", include_owner=True)
+        merge.upload(api, rows, TZ, "a.ics", "verify", include_owner=True)
+        self.assertEqual(len(api.writes), before)
+        api.cal["id"] = "wrong@example.org"
+        with self.assertRaises(ValueError):
+            merge.upload(api, rows, TZ, "a.ics", "apply", include_owner=True)
+
+    def test_overlap_blocks_writes(self):
+        api = Fake()
+        api.events["native"] = {"id": "native", "iCalUID": "one", "etag": "event-etag"}
+        with self.assertRaises(ValueError):
+            merge.upload(api, self.rows(), TZ, None, "sample", include_owner=True)
+        self.assertEqual(api.writes, [])
+        self.assertFalse(merge.STATE.exists())
+
+    def test_cancel_blocks_writes(self):
+        api = Fake()
+        merge.upload(
+            api,
+            self.rows(),
+            TZ,
+            None,
+            "sample",
+            confirm=lambda _: False,
+            include_owner=True,
+        )
+        self.assertEqual(api.writes, [])
+        self.assertFalse(merge.STATE.exists())
+
+    def test_label_limit(self):
+        api = Fake()
+        api.cal["labelProperties"]["eventLabels"] = [
+            {"id": str(i), "name": str(i), "backgroundColor": "#111111"}
+            for i in range(199)
+        ]
+        with self.assertRaises(ValueError):
+            merge.upload(api, self.rows(), TZ, None, "apply", include_owner=True)
+        self.assertEqual(api.writes, [])
+
+    def test_icloud(self):
+        try:
+            from icloud_export import export_one
+        except ModuleNotFoundError:
+            self.skipTest("Optional caldav missing")
+        remote = Mock()
+        remote.get_property.return_value = "#234567FF"
+        remote.get_events.return_value = [Mock(data=a)]
+        cal = export_one(remote, "Friends")
+        self.assertEqual(str(cal["X-APPLE-CALENDAR-COLOR"]), "#234567FF")
+        self.assertEqual(len(cal.walk("VEVENT")), 3)
+
+    def test_pages(self):
+        api = Mock()
+        api.request.side_effect = [
+            {"items": [{"id": "a"}], "nextPageToken": "tok"},
+            {"items": [{"id": "b"}]},
+        ]
+        self.assertEqual(set(merge.inventory(api, "/events")), {"a", "b"})
+        self.assertEqual(api.request.call_args.kwargs["pageToken"], "tok")
+
+    def test_fixed_offset(self):
+        Path("a.ics").write_text(a.replace("America/Los_Angeles", "GMT-0700"))
+        master, moved = self.rows()[0]["events"]
+        self.assertEqual(master["start"]["timeZone"], "Etc/GMT+7")
+        self.assertEqual(moved["start"]["dateTime"], "2026-11-01T19:00:00-07:00")
+        self.assertIn("20261102T010000Z", master["recurrence"][1])
+
+    def test_missing_master(self):
+        Path("a.ics").write_text(
+            calendar(
+                a[
+                    a.index("BEGIN:VEVENT", a.index("END:VEVENT")) : a.index(
+                        "END:VCALENDAR"
+                    )
+                ]
+            )
+        )
+        events = self.rows()[0]["events"]
+        self.assertEqual(len(events), 1)
+        self.assertNotIn("recurrence", events[0])
+        self.assertEqual(events[0]["start"]["dateTime"], "2026-11-01T19:00:00-08:00")
+        self.assertEqual(
+            events[0]["extendedProperties"]["private"]["sourceOccurrence"],
+            "20261102T020000Z",
+        )
+        self.assertIn(
+            "Cancelled occurrences without a master",
+            Path("series-review.json").read_text(),
+        )
+
+    def test_identical_master(self):
+        first = (
+            b[b.index("BEGIN:VEVENT") : b.index("END:VEVENT") + len("END:VEVENT")]
+            + "\n"
+        )
+        Path("b.ics").write_text(b.replace("END:VCALENDAR", first + "END:VCALENDAR"))
+        self.assertEqual(len(self.rows()[1]["events"]), 2)
+
+    def test_conflicting_master(self):
+        Path("b.ics").write_text(b.replace("UID:two", "UID:one"))
+        errors = merge.plan(Path("."), TZ)[2]
+        self.assertIn("2 distinct masters", errors[0])
+        self.assertNotIn("Lunch", Path("series-review.json").read_text())
+
+    def test_missing_master_conflicting_exception(self):
+        first = a[
+            a.index("BEGIN:VEVENT", a.index("END:VEVENT")) : a.index("END:VCALENDAR")
+        ]
+        Path("a.ics").write_text(calendar(first + first.replace("T190000", "T193000")))
+        self.assertIn("conflicting copies", merge.plan(Path("."), TZ)[2][0])
+
+    @patch("merge.time.sleep")
+    def test_import_people(self, sleep):
+        Path("a.ics").write_text(
+            a.replace(
+                "ATTENDEE:mailto:",
+                "ORGANIZER;CN=Host:mailto:host@example.org\nATTENDEE;CN=Guest;ROLE=OPT-PARTICIPANT;PARTSTAT=ACCEPTED:mailto:",
+            )
+        )
+        rows = self.rows()
+        event = rows[0]["events"][0]
+        self.assertEqual(
+            event["attendees"],
+            [
+                {
+                    "email": "nobody@example.com",
+                    "optional": True,
+                    "responseStatus": "accepted",
+                    "displayName": "Guest",
+                }
+            ],
+        )
+        self.assertEqual(event["organizer"]["email"], "host@example.org")
+        api = Fake()
+        merge.upload(api, rows, TZ, None, "sample", include_owner=True)
+        self.assertTrue(any(p.endswith("/events/import") for p, _, _ in api.writes))
+        api.events["google0"]["attendees"] = []
+        with self.assertRaises(merge.CompletedWithFailures):
+            merge.upload(api, rows, TZ, None, "apply", include_owner=True)
+        self.assertIn("every guest", Path("failed-events.json").read_text())
+
+    def test_missing_email_description(self):
+        Path("a.ics").write_text(a.replace("mailto:nobody@example.com", "urn:uuid:abc"))
+        for event in self.rows()[0]["events"]:
+            self.assertIn("Guest: urn:uuid:abc", event["description"])
+            self.assertNotIn("attendees", event)
+
+    def test_local_mapping(self):
+        Path("a.ics").write_text(
+            a.replace(
+                "ATTENDEE:mailto:nobody@example.com",
+                "ORGANIZER;CN=Host:urn:uuid:xyz\nATTENDEE;CN=Alex:urn:uuid:abc",
+            )
+        )
+        self.rows()
+        review = merge.json.loads(merge.REVIEW.read_text())
+        self.assertEqual(len(review), 2)
+        for item in review.values():
+            item["email"] = item["name"] + "@example.org"
+        merge.save(merge.REVIEW, review)
+        for event in self.rows()[0]["events"]:
+            self.assertEqual(event["organizer"]["email"], "Host@example.org")
+            self.assertEqual(event["attendees"][0]["email"], "Alex@example.org")
+        self.assertEqual(review, merge.json.loads(merge.REVIEW.read_text()))
+
+    def test_local_only(self):
+        Path("a.ics").write_text(
+            a.replace(
+                "ATTENDEE:mailto:", "ATTENDEE;CN=Alex:urn:uuid:abc\nATTENDEE:mailto:"
+            )
+        )
+        self.rows()
+        review = merge.json.loads(merge.REVIEW.read_text())
+        next(iter(review.values()))["email"] = "LOCAL_ONLY"
+        merge.save(merge.REVIEW, review)
+        for event in self.rows()[0]["events"]:
+            self.assertEqual(len(event["attendees"]), 1)
+            self.assertNotIn("urn:uuid", str(event))
+
+    def test_email_parameter(self):
+        Path("a.ics").write_text(
+            a.replace(
+                "ATTENDEE:mailto:nobody@example.com",
+                'ATTENDEE;EMAIL="mailto:alex@example.org":urn:uuid:abc',
+            )
+        )
+        self.assertEqual(
+            self.rows()[0]["events"][0]["attendees"][0]["email"], "alex@example.org"
+        )
+
+    @patch("merge.time.sleep")
+    def test_mixed_guest_description(self, sleep):
+        Path("a.ics").write_text(
+            a.replace(
+                "ATTENDEE:mailto:",
+                "DESCRIPTION:Keep & save\nORGANIZER;CN=Host:urn:uuid:abc\nATTENDEE;CN=Alex <A>;PARTSTAT=TENTATIVE:urn:uuid:def\nATTENDEE:mailto:",
+            )
+        )
+        rows = self.rows()
+        api = Fake()
+        merge.upload(api, rows, TZ, None, "sample", include_owner=True)
+        for event in [*rows[0]["events"], api.events["google0"]]:
+            self.assertEqual(
+                [g["email"] for g in event["attendees"]],
+                ["nobody@example.com"]
+                + (["mock@example.org"] if event is api.events["google0"] else []),
+            )
+            self.assertNotIn("organizer", event)
+            self.assertEqual(
+                event["description"],
+                "Keep &amp; save<br><br>Participants without email<br>Organizer: Host<br>Guest: Alex &lt;A&gt; (TENTATIVE)",
+            )
+
+    def test_audit_all_issues_no_writes(self):
+        api = Fake()
+        api.events["native"] = {"id": "native", "iCalUID": "one"}
+        merge.upload(
+            api,
+            self.rows(),
+            TZ,
+            "a.ics",
+            "audit",
+            confirm=lambda _: self.fail(),
+            include_owner=True,
+        )
+        report = merge.json.loads(Path("matching-review.json").read_text())
+        self.assertEqual(
+            [x["reason"] for x in report],
+            [
+                "primary UID found without matching occurrence",
+                "other source overlaps a primary UID",
+            ],
+        )
+        self.assertFalse(api.writes)
+        self.assertFalse(merge.STATE.exists())
+        with self.assertRaises(ValueError):
+            merge.upload(api, self.rows(), TZ, "a.ics", "apply", include_owner=True)
+        self.assertFalse(api.writes)
+
+    def test_audit_missing_and_duplicate(self):
+        api = Fake()
+        for k in ("x", "y"):
+            api.events[k] = {"id": k, "iCalUID": "one"}
+        merge.upload(api, self.rows(), TZ, "b.ics", "audit", include_owner=True)
+        reasons = [
+            x["reason"]
+            for x in merge.json.loads(Path("matching-review.json").read_text())
+        ]
+        self.assertIn("multiple exact primary matches", reasons)
+        self.assertIn("primary UID absent", reasons)
+        self.assertFalse(api.writes)
+
+    @patch("merge.time.sleep")
+    def test_reviewed_skip(self, sleep):
+        api = Fake()
+        api.events["native"] = {"id": "native", "iCalUID": "one", "etag": "event-etag"}
+        rows = self.rows()
+        merge.upload(api, rows, TZ, "a.ics", "audit", include_owner=True)
+        Path("skip-reviewed.json").write_bytes(
+            Path("matching-review.json").read_bytes()
+        )
+        for mode in ("sample", "apply", "verify"):
+            merge.upload(
+                api, rows, TZ, "a.ics", mode, skip_reviewed=True, include_owner=True
+            )
+            self.assertEqual(len(api.events), 2)
+            self.assertIn(rows[1]["events"][1]["id"], api.events)
+            self.assertNotIn(rows[1]["events"][0]["id"], api.events)
+            self.assertNotIn(rows[0]["events"][1]["id"], api.events)
+        with self.assertRaises(ValueError):
+            merge.upload(api, rows, TZ, "a.ics", "apply", include_owner=True)
+
+    def test_changed_review_blocks(self):
+        api = Fake()
+        rows = self.rows()
+        merge.upload(api, rows, TZ, "a.ics", "audit", include_owner=True)
+        Path("skip-reviewed.json").write_bytes(
+            Path("matching-review.json").read_bytes()
+        )
+        api.events["native"] = {"id": "native", "iCalUID": "one"}
+        with self.assertRaisesRegex(ValueError, "issues changed"):
+            merge.upload(
+                api, rows, TZ, "a.ics", "sample", skip_reviewed=True, include_owner=True
+            )
+        self.assertFalse(api.writes)
+        self.assertFalse(merge.STATE.exists())
+
+    def test_owner_roles(self):
+        user = "test@example.com"
+        for e in [
+            {"iCalUID": "a", "organizer": {"email": user.upper()}},
+            {
+                "iCalUID": "b",
+                "attendees": [{"email": user, "responseStatus": "declined"}],
+            },
+            {},
+        ]:
+            self.assertIs(merge.include_calendar_owner(e, user), e)
+        e = {"iCalUID": "abc", "organizer": {"email": "other@example.com"}}
+        added = merge.include_calendar_owner(e, user)
+        self.assertEqual(
+            added["attendees"], [{"email": user, "responseStatus": "needsAction"}]
+        )
+        self.assertNotIn("attendees", e)
+        self.assertEqual(added["organizer"], e["organizer"])
+
+    @patch("merge.time.sleep")
+    def test_resume_owner_error(self, sleep):
+        api = Fake()
+        rows = self.rows()
+        merge.save(
+            merge.STATE,
+            {"plan": merge.digest(["primary-v2", TZ, None, rows]), "id": api.cal["id"]},
+        )
+        api.events[rows[1]["events"][0]["id"]] = rows[1]["events"][0]
+        with self.assertRaisesRegex(ValueError, "include-owner"):
+            merge.upload(api, rows, TZ, None, "sample")
+        self.assertFalse(api.writes)
+        for _ in range(2):
+            merge.upload(api, rows, TZ, None, "sample", include_owner=True)
+            self.assertEqual(len(api.events), 2)
+        self.assertEqual(
+            api.events["google1"]["attendees"][-1],
+            {"email": "mock@example.org", "responseStatus": "needsAction"},
+        )
+
+    @patch("merge.time.sleep")
+    def test_refresh_recolor(self, sleep):
+        old = {"id": "e", "iCalUID": "u", "etag": "v1"}
+        api = Mock()
+        api.request.side_effect = [
+            merge.StaleVersion(),
+            dict(old, etag="v2", summary="changed"),
+            {"eventLabelId": "blue"},
+        ]
+        self.assertTrue(merge.recolor_event(api, "/e", old, "blue"))
+        self.assertEqual(api.request.call_args.kwargs["etag"], "v2")
+        self.assertEqual(api.request.call_args.kwargs["body"], {"eventLabelId": "blue"})
+
+    @patch("merge.time.sleep")
+    def test_refresh_guards(self, sleep):
+        old = {"id": "e", "iCalUID": "u", "etag": "v1"}
+        for change in [
+            {"status": "cancelled"},
+            {"colorId": "7"},
+            {"eventLabelId": "red"},
+            {"iCalUID": "other"},
+        ]:
+            api = Mock()
+            api.request.side_effect = [merge.StaleVersion(), dict(old, **change)]
+            with self.assertRaises(RuntimeError):
+                merge.recolor_event(api, "/e", old, "blue")
+            self.assertEqual(api.request.call_count, 2)
+        api = Mock()
+        api.request.side_effect = [merge.StaleVersion(), dict(old, eventLabelId="blue")]
+        self.assertFalse(merge.recolor_event(api, "/e", old, "blue"))
+
+    @patch("merge.time.sleep")
+    def test_calendar_refresh(self, sleep):
+        cal = Fake().cal
+        api = Mock()
+        api.request.side_effect = [merge.StaleVersion(), dict(cal, etag="new"), {}]
+        self.assertEqual(len(merge.update_labels(api, "/cal", cal, self.rows())), 3)
+        self.assertEqual(api.request.call_args.kwargs["etag"], "new")
+
+    def test_http_412(self):
+        api = merge.Google.__new__(merge.Google)
+        api.session = Mock()
+        api.session.request.return_value = Mock(
+            status_code=412, text="failedPrecondition"
+        )
+        with self.assertRaises(merge.StaleVersion):
+            api.request(
+                "/events/e", body={"eventLabelId": "blue"}, method="PATCH", etag="old"
+            )
+        with self.assertRaisesRegex(RuntimeError, "meeting import"):
+            api.request("/events/import", body={"iCalUID": "x"})
+
+    @patch("merge.time.sleep")
+    def test_preserve_gmail_resume(self, sleep):
+        api = Fake()
+        Path("b.ics").write_text(b.replace("UID:one", "UID:trip"))
+        rows = self.rows()
+        original = {
+            "id": "mail",
+            "iCalUID": "one",
+            "eventType": "fromGmail",
+            "visibility": "private",
+            "eventLabelId": "existing",
+            "attendees": [{"email": "test@example.org"}],
+        }
+        api.events["mail"] = dict(original)
+        api.events["exception"] = {
+            "id": "exception",
+            "iCalUID": "one",
+            "eventType": "default",
+            "etag": "event-etag",
+            "originalStartTime": {"dateTime": "2026-11-01T18:00:00-08:00"},
+        }
+        merge.save(
+            merge.STATE,
+            {
+                "plan": merge.digest(["primary-v2", TZ, "a.ics", rows]),
+                "id": api.cal["id"],
+            },
+        )
+        for mode in ("apply", "verify", "apply"):
+            merge.upload(api, rows, TZ, "a.ics", mode, include_owner=True)
+            self.assertEqual(api.events["mail"], original)
+            self.assertEqual(
+                api.events["exception"]["eventLabelId"], rows[0]["label"]["id"]
+            )
+            self.assertEqual(len(api.events), 4)
+        self.assertFalse(any(path.endswith("/mail") for path, _, _ in api.writes))
+
+    def test_inventory_fetches_event_type(self):
+        api = Mock()
+        api.request.return_value = {"items": []}
+        merge.inventory(api, "/events")
+        self.assertIn("eventType", api.request.call_args.kwargs["fields"])
+
+    @patch("merge.time.sleep")
+    def test_continue_then_retry(self, sleep):
+        api = Fake()
+        rows = self.rows()
+        original = api.request
+
+        def fail_two(path="", body=None, **kwargs):
+            if path.endswith("/import") and body:
+                raise RuntimeError("Google HTTP 400 invalid guest")
+            return original(path, body=body, **kwargs)
+
+        api.request = fail_two
+        with self.assertRaises(merge.CompletedWithFailures):
+            merge.upload(api, rows, TZ, None, "apply", include_owner=True)
+        self.assertEqual(len(api.events), 2)
+        self.assertEqual(len(Path("event-errors.jsonl").read_text().splitlines()), 2)
+        failures = merge.json.loads(Path("failed-events.json").read_text())
+        self.assertEqual(len(failures), 2)
+        self.assertIn("invalid guest", failures[0]["error"])
+        api.request = original
+        merge.upload(api, rows, TZ, None, "apply", include_owner=True)
+        self.assertEqual(len(api.events), 4)
+        self.assertEqual(merge.json.loads(Path("failed-events.json").read_text()), [])
+
+    @patch("merge.time.sleep")
+    def test_failure_after_write(self, sleep):
+        api = Fake()
+        original = api.request
+
+        def post_error(path="", body=None, **kwargs):
+            result = original(path, body=body, **kwargs)
+            if path.endswith("/import"):
+                raise RuntimeError("ambiguous result")
+            return result
+
+        api.request = post_error
+        merge.upload(api, self.rows(), TZ, None, "apply", include_owner=True)
+        self.assertEqual(len(api.events), 4)
+        self.assertEqual(merge.json.loads(Path("failed-events.json").read_text()), [])
+
+    @patch("merge.time.sleep")
+    def test_quota_stops(self, sleep):
+        api = merge.Google.__new__(merge.Google)
+        api.session = Mock()
+        api.session.request.return_value = Mock(status_code=429, ok=False, text="quota")
+        with self.assertRaises(merge.SystemFailure):
+            api.request("/events/import", body={"iCalUID": "x"})
+
+    @patch("merge.time.sleep")
+    def test_continue_failed_recolor(self, sleep):
+        api = Fake()
+        Path("b.ics").write_text(b.replace("UID:one", "UID:trip"))
+        api.events["native"] = {"id": "native", "iCalUID": "one"}
+        api.events["exception"] = {
+            "id": "exception",
+            "iCalUID": "one",
+            "etag": "event-etag",
+            "originalStartTime": {"dateTime": "2026-11-01T18:00:00-08:00"},
+        }
+        with self.assertRaises(merge.CompletedWithFailures):
+            merge.upload(api, self.rows(), TZ, "a.ics", "apply", include_owner=True)
+        self.assertEqual(len(api.events), 4)
+        self.assertEqual(
+            merge.json.loads(Path("failed-events.json").read_text())[0]["operation"],
+            "recolor",
+        )
+
+    def test_eta(self):
+        import io
+
+        with (
+            patch("merge.sys.stderr", io.StringIO()) as stream,
+            patch("merge.time.monotonic", side_effect=[0, 10]),
+        ):
+            merge.Progress(200).show(100, 2)
+            self.assertIn("ETA 00:00:10", stream.getvalue())
+
+    def test_killed_error_writer(self):
+        import subprocess, sys
+
+        code = r"""
+import sys,os
+sys.path.insert(0,sys.argv[1])
+import merge
+real=merge.os.replace
+def replace(src,dst):
+    if dst==merge.LOG:
+        if sys.argv[2]=="before": os._exit(77)
+        real(src,dst)
+        os._exit(77)
+    real(src,dst)
+merge.os.replace=replace
+original=merge.os.fdopen
+class Partial:
+    def __init__(self,f):
+        self.f=f
+    def __enter__(self):return self
+    def __exit__(self,*args):self.f.close()
+    def write(self,data):
+        self.f.write(data[:len(data)//2])
+        self.f.flush()
+        os._exit(77)
+def open_file(fd,mode):
+    f=original(fd,mode)
+    if sys.argv[2]=="mid" and merge.PENDING.exists():return Partial(f)
+    return f
+merge.os.fdopen=open_file
+with merge.single_writer():
+    merge.append_error({"error":"new"})
+"""
+        for stage in ("before", "mid", "after"):
+            merge.LOG.write_bytes(b'{"error":"old"}\n')
+            proc = subprocess.run(
+                [sys.executable, "-c", code, str(Path(merge.__file__).parent), stage]
+            )
+            self.assertEqual(proc.returncode, 77)
+            self.assertTrue(merge.PENDING.exists())
+            previous = [
+                merge.json.loads(x)["error"]
+                for x in merge.LOG.read_bytes().splitlines()
+            ]
+            self.assertEqual(previous, ["old", "new"] if stage == "after" else ["old"])
+            with merge.single_writer():
+                merge.recover_error()
+                self.assertFalse(merge.PENDING.exists())
+            self.assertEqual(
+                [
+                    merge.json.loads(x)["error"]
+                    for x in merge.LOG.read_bytes().splitlines()
+                ],
+                ["old", "new"],
+            )
+
+    def test_atomic_report_write_failure(self):
+        report = Path("failed-events.json")
+        merge.save(report, [1])
+        with (
+            patch("merge.os.replace", side_effect=OSError("disk full")),
+            self.assertRaises(OSError),
+        ):
+            merge.save(report, [2])
+        self.assertEqual(merge.json.loads(report.read_bytes()), [1])
+
+    def test_summary_redaction(self):
+        import io
+
+        data = [
+            {
+                "error": 'Google HTTP 400 {"reason":"private@example.com"}',
+                "summary": "SECRET",
+            },
+            {"error": 'Google HTTP 403 {"reason":"forbiddenForNonOrganizer"}'},
+            {"error": "SECRET", "stage": "verify"},
+        ]
+        for item in data:
+            merge.append_error(item)
+        merge.save(Path("failed-events.json"), data)
+        for unresolved in (False, True):
+            with patch("merge.sys.stdout", io.StringIO()) as stream:
+                merge.summarize_errors(unresolved)
+                text = stream.getvalue()
+                self.assertNotIn("private", text)
+                self.assertNotIn("SECRET", text)
+                self.assertIn("HTTP 403 / forbiddenForNonOrganizer", text)
+
+    def test_partial_legacy_line(self):
+        merge.LOG.write_bytes(b'{"error":"ok"}\n{"erro')
+        merge.append_error({"error": "new"})
+        self.assertEqual(
+            merge.LOG.read_bytes().splitlines(),
+            [b'{"error":"ok"}', b'{"erro', b'{"error": "new"}'],
+        )
+
+    @unittest.skipUnless(os.name == "posix", "POSIX lock")
+    def test_writers_locked(self):
+        with merge.single_writer():
+            with self.assertRaises(SystemExit), merge.single_writer():
+                self.fail("second writer entered")
+
+    @patch("merge.time.sleep")
+    def test_resume_with_one_new_absent_primary(self, sleep):
+        api = Fake()
+        rows = self.rows()
+        skip = Path("skip-reviewed.json")
+
+        def run(mode="apply", **kwargs):
+            merge.upload(
+                api,
+                rows,
+                TZ,
+                "a.ics",
+                mode,
+                skip_reviewed=True,
+                include_owner=True,
+                **kwargs,
+            )
+
+        rows[1]["events"][0]["extendedProperties"]["private"]["sourceUIDHash"] = (
+            merge.digest("other")
+        )
+        # One missing occurrence initially, then one more missing event during resume.
+        api.events["native"] = {"id": "native", "iCalUID": "one", "etag": "event-etag"}
+        api.events["second"] = {"id": "second", "iCalUID": "two", "etag": "event-etag"}
+        rows[0]["events"].append(rows[1]["events"].pop())
+        merge.upload(api, rows, TZ, "a.ics", "audit")
+        skip.write_bytes(Path("matching-review.json").read_bytes())
+        initial = skip.read_bytes()
+        run("sample")
+        old = merge.STATE.read_bytes()
+        del api.events["second"]
+        count = len(api.writes)
+        with self.assertRaisesRegex(ValueError, "issues changed"):
+            run()
+        with self.assertRaisesRegex(ValueError, "declined"):
+            run(review_new=lambda items: False)
+        run(review_new=lambda items: True, confirm=lambda _: False)
+        self.assertEqual(old, merge.STATE.read_bytes())
+        self.assertEqual(count, len(api.writes))
+        callback = Mock(return_value=True)
+        run(review_new=callback)
+        self.assertEqual(len(callback.call_args.args[0]), 1)
+        self.assertEqual(skip.read_bytes(), initial)
+        self.assertEqual(
+            merge.json.loads(old)["plan"],
+            merge.json.loads(merge.STATE.read_bytes())["plan"],
+        )
+        run("verify")
+        run()
+        self.assertNotIn("second", api.events)
+        api.events["second"] = {"id": "second", "iCalUID": "two"}
+        with self.assertRaisesRegex(ValueError, "disappeared"):
+            run(review_new=callback)
+        self.assertEqual(callback.call_count, 1)
