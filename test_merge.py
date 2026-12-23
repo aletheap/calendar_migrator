@@ -1,3 +1,4 @@
+import io
 import os
 import tempfile
 import unittest
@@ -235,6 +236,128 @@ class Tests(unittest.TestCase):
         api.cal["id"] = "wrong@example.org"
         with self.assertRaises(ValueError):
             merge.upload(api, rows, TZ, "a.ics", "apply", include_owner=True)
+
+    @patch("merge.time.sleep")
+    def test_resume_counts_before_confirmation_and_progress(self, sleep):
+        Path("b.ics").write_text(b.replace("UID:one", "UID:trip"))
+        rows = self.rows()
+        api = Fake()
+        api.events["native"] = {
+            "id": "native",
+            "iCalUID": "one",
+            "etag": "event-etag",
+            "eventLabelId": rows[0]["label"]["id"],
+        }
+        api.events["exception"] = {
+            "id": "exception",
+            "iCalUID": "one",
+            "etag": "event-etag",
+            "originalStartTime": {"dateTime": "2026-11-01T18:00:00-08:00"},
+        }
+        copied = rows[1]["events"][0]
+        api.events[copied["id"]] = dict(copied)
+        out, err = io.StringIO(), io.StringIO()
+
+        def confirm(_):
+            self.assertIn(
+                "Already imported: 1\nAlready correctly colored: 1\nRemaining writes: 2 (new events: 1, recolors: 1)",
+                out.getvalue(),
+            )
+            self.assertFalse(api.writes)
+            return True
+
+        with patch("merge.sys.stdout", out), patch("merge.sys.stderr", err):
+            merge.upload(api, rows, TZ, "a.ics", "apply", confirm=confirm)
+        self.assertIn("2/2 ETA", err.getvalue())
+        self.assertEqual(
+            len([path for path, _, _ in api.writes if "/events" in path]), 2
+        )
+        api.writes.clear()
+        for mode in ("apply", "verify", "audit"):
+            with patch("merge.sys.stdout", new_callable=io.StringIO) as log:
+                merge.upload(api, rows, TZ, "a.ics", mode)
+            self.assertIn(
+                "Already imported: 2\nAlready correctly colored: 2\nRemaining writes: 0",
+                log.getvalue(),
+            )
+            self.assertFalse(api.writes)
+
+    def test_sample_counts_only_selected_events(self):
+        api = Fake()
+        rows = self.rows()
+        with patch("merge.sys.stdout", new_callable=io.StringIO) as log:
+            merge.upload(
+                api,
+                rows,
+                TZ,
+                None,
+                "sample",
+                include_owner=True,
+                confirm=lambda _: False,
+            )
+        self.assertIn("Selected sample: 2", log.getvalue())
+        self.assertIn(
+            "Remaining writes: 2 (new events: 2, recolors: 0)", log.getvalue()
+        )
+        self.assertFalse(api.writes)
+
+    def test_counts_exclude_gmail_unresolved_and_invalid_copies(self):
+        api = Fake()
+        rows = self.rows()
+        api.events["native"] = {
+            "id": "native",
+            "iCalUID": "one",
+            "eventType": "fromGmail",
+            "eventLabelId": rows[0]["label"]["id"],
+        }
+        with patch("merge.sys.stdout", new_callable=io.StringIO) as log:
+            merge.upload(api, rows, TZ, "a.ics", "audit")
+        self.assertIn("Unresolved records: 2", log.getvalue())
+        self.assertIn(
+            "Already imported: 0\nAlready correctly colored: 0\nRemaining writes: 1",
+            log.getvalue(),
+        )
+        self.assertIn("Keeping 1 Gmail-generated", log.getvalue())
+        merge.save(
+            Path("skip-reviewed.json"),
+            merge.json.loads(Path("matching-review.json").read_text()),
+        )
+        event = rows[1]["events"][1]
+        api.events[event["id"]] = dict(event, eventLabelId="wrong")
+        with patch("merge.sys.stdout", new_callable=io.StringIO) as log:
+            merge.upload(
+                api,
+                rows,
+                TZ,
+                "a.ics",
+                "apply",
+                skip_reviewed=True,
+                confirm=lambda _: False,
+            )
+        self.assertIn("Existing copies needing review: 1", log.getvalue())
+        self.assertIn(
+            "Already imported: 0\nAlready correctly colored: 0\nRemaining writes: 0",
+            log.getvalue(),
+        )
+        self.assertFalse(api.writes)
+
+    def test_verify_reports_missing_writes_without_executing_them(self):
+        rows = self.rows()
+        api = Fake()
+        api.cal["labelProperties"]["eventLabels"] = merge.merged_labels(api.cal, rows)
+        merge.save(
+            merge.STATE,
+            {"plan": merge.digest(["primary-v2", TZ, None, rows]), "id": api.cal["id"]},
+        )
+        with (
+            patch("merge.sys.stdout", new_callable=io.StringIO) as log,
+            self.assertRaises(merge.CompletedWithFailures),
+        ):
+            merge.upload(api, rows, TZ, None, "verify")
+        self.assertIn(
+            "Remaining writes: 4 (new events: 4, recolors: 0)", log.getvalue()
+        )
+        self.assertFalse(api.writes)
 
     def test_overlap_blocks_writes(self):
         api = Fake()
@@ -718,7 +841,6 @@ class Tests(unittest.TestCase):
         )
 
     def test_eta(self):
-        import io
 
         with (
             patch("merge.sys.stderr", io.StringIO()) as stream,
@@ -796,7 +918,6 @@ with merge.single_writer():
         self.assertEqual(merge.json.loads(report.read_bytes()), [1])
 
     def test_summary_redaction(self):
-        import io
 
         data = [
             {

@@ -1271,7 +1271,6 @@ def prepare_actions(
     )
     print(f"Exact primary matches: {totals['recolor'] + totals['preserve']}")
     print(f"Existing Gmail-generated events left unchanged: {totals['preserve']}")
-    print(f"New records: {totals['insert']}; already imported: {totals['copied']}")
     for reason, n in sorted(counts.items()):
         print(f"{reason}: {n}")
     print(f"Unresolved records: {len(issues)}")
@@ -1333,6 +1332,42 @@ def include_calendar_owner(event, owner):
     }
 
 
+def summarize_writes(target, actions, existing, mode):
+    """Report the selected records and return the exact event write queue."""
+    counts = Counter()
+    pending = []
+    for event in target:
+        action, eid = actions[event["id"]]
+        if (
+            action == "recolor"
+            and existing[eid].get("eventLabelId") == event["eventLabelId"]
+        ):
+            action = "colored"
+        counts[action] += 1
+        if action in ("insert", "recolor"):
+            pending.append(event)
+
+    heading = {
+        "sample": "Selected sample",
+        "audit": "Eligible records (read-only audit)",
+        "verify": "Eligible records (read-only verification)",
+    }.get(mode, "Selected records")
+    print(f"{heading}: {len(target)}")
+    print(f"Already imported: {counts['copied']}")
+    print(f"Already correctly colored: {counts['colored']}")
+    print(
+        f"Remaining writes: {len(pending)} "
+        f"(new events: {counts['insert']}, recolors: {counts['recolor']})"
+    )
+    if counts["preserve"]:
+        print(
+            f"Keeping {counts['preserve']} Gmail-generated events in place with their existing colors and privacy settings."
+        )
+    if counts["review"]:
+        print(f"Existing copies needing review: {counts['review']}")
+    return pending
+
+
 def upload(
     api,
     rows,
@@ -1391,26 +1426,19 @@ def upload(
         approved=approved,
         review_new=review_new,
     )
-    if mode == "audit":
-        print("Read-only audit finished. No Google changes made.")
-        return
-    merged = merged_labels(cal, rows)
     target = []
     for row in rows:
         eligible = [e for e in row["events"] if e["id"] in actions]
         if mode == "sample":
             eligible = sorted(eligible, key=lambda e: not bool(e.get("attendees")))[:1]
         target.extend(eligible)
+    if mode == "audit":
+        summarize_writes(target, actions, existing, mode)
+        print("Read-only audit finished. No Google changes made.")
+        return
     if not target:
         raise ValueError("No eligible records. No Google changes made.")
-    counts = Counter(actions[e["id"]][0] for e in target)
-    print(
-        f"Selected records: {counts['insert']} new, {counts['recolor']} existing to check/recolor, {counts['copied']} already copied."
-    )
-    if counts["preserve"]:
-        print(
-            f"Keeping {counts['preserve']} Gmail-generated events in place with their existing colors and privacy settings."
-        )
+    merged = merged_labels(cal, rows)
     owner_count = sum(
         actions[e["id"]][0] == "insert" and missing_owner(e, calendar_id)
         for e in target
@@ -1429,6 +1457,7 @@ def upload(
             else e
             for e in target
         ]
+    pending = summarize_writes(target, actions, existing, mode)
     if mode != "verify":
         if confirm is not None and not confirm(calendar_id):
             print("Cancelled. No changes made.")
@@ -1445,7 +1474,7 @@ def upload(
             "backgroundColor", ""
         ).upper() or actual.get("name") != label.get("name"):
             raise ValueError("Google did not return the expected labels.")
-    run_events(api, events_path, existing, target, actions, mode)
+    run_events(api, events_path, existing, target, actions, mode, pending)
 
 
 class SystemFailure(RuntimeError):
@@ -1498,18 +1527,9 @@ def failure(event, action, stage, exc):
     }
 
 
-def run_events(api, events_path, existing, target, actions, mode):
-    pending = []
-    for event in target:
-        action, eid = actions[event["id"]]
-        if mode != "verify" and (
-            action == "insert"
-            or (
-                action == "recolor"
-                and existing[eid].get("eventLabelId") != event["eventLabelId"]
-            )
-        ):
-            pending.append(event)
+def run_events(api, events_path, existing, target, actions, mode, pending):
+    if mode == "verify":
+        pending = []
     added = recolored = 0
     errors = {}
     run_id = uuid.uuid4().hex

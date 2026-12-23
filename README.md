@@ -133,6 +133,14 @@ The importer leaves existing primary events of type fromGmail unchanged, includi
 
 ### Progress and failed events
 
+Before confirming an import, check the three counts for the selected records.
+
+- **Already imported** counts verified copies from other calendars.
+- **Already correctly colored** counts existing primary events with the expected label, including those recolored in earlier runs.
+- **Remaining writes** counts new events and recolors. Their sum is the progress bar total. It excludes calendar label setup, retries and verification reads.
+
+The importer lists preserved Gmail events and existing copies needing review separately. Unresolved matches and reviewed exclusions are outside these counts. Sample shows only the selected sample. Audit and verify show the work remaining for an apply run and make no changes to Google.
+
 The terminal bar counts pending writes attempted during this run. ETA uses elapsed time per attempted write and excludes sign-in, inventory and final verification. Redirected output prints every 100 attempts. The errors count is provisional.
 
 Individual event API rejections, recolor failures and verification mismatches are recorded locally while other events continue. Account, quota, network, service, shared label and input errors can still stop the run. These files contain private calendar details. Do not upload them.
