@@ -4,6 +4,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import requests
+
 import merge
 
 TZ = "America/Los_Angeles"
@@ -731,6 +733,8 @@ class Tests(unittest.TestCase):
         code = r"""
 import sys,os
 sys.path.insert(0,sys.argv[1])
+import requests
+
 import merge
 real=merge.os.replace
 def replace(src,dst):
@@ -881,3 +885,198 @@ with merge.single_writer():
         with self.assertRaisesRegex(ValueError, "disappeared"):
             run(review_new=callback)
         self.assertEqual(callback.call_count, 1)
+
+
+def reply(status=200, data=None, retry_after=None):
+    headers = {} if retry_after is None else {"Retry-After": retry_after}
+    res = Mock(status_code=status, headers=headers, text=merge.json.dumps(data))
+    res.json.return_value = data
+    return res
+
+
+class RecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.api = merge.Google.__new__(merge.Google)
+        self.api.session = Mock()
+        self.send = self.api.session.request
+        self.sleep = self.enterContext(patch("merge.time.sleep"))
+        self.enterContext(patch("merge.random.random", return_value=0.25))
+        self.stderr = self.enterContext(patch("merge.sys.stderr"))
+
+    def methods(self):
+        return [call.args[0] for call in self.send.call_args_list]
+
+    def delays(self):
+        return [call.args[0] for call in self.sleep.call_args_list]
+
+    def test_limits_on_reads_and_all_writes(self):
+        for path, kwargs in [
+            ("/primary", {}),
+            ("/cal/events", {"pageToken": "private"}),
+            ("/cal/events", {"body": {"id": "private"}, "sendUpdates": "none"}),
+            ("/cal/events/import", {"body": {"iCalUID": "private"}}),
+            (
+                "/cal/events/private",
+                {"body": {"eventLabelId": "red"}, "method": "PATCH", "etag": "v1"},
+            ),
+            (
+                "/cal",
+                {"body": {"labelProperties": {}}, "method": "PATCH", "etag": "v2"},
+            ),
+        ]:
+            with self.subTest(path=path):
+                self.sleep.reset_mock()
+                self.send.reset_mock()
+                self.send.side_effect = [
+                    reply(429, retry_after="9"),
+                    reply(
+                        403,
+                        {"error": {"errors": [{"reason": "userRateLimitExceeded"}]}},
+                    ),
+                    reply(
+                        403, {"error": {"errors": [{"reason": "rateLimitExceeded"}]}}
+                    ),
+                    reply(data={"id": "ok"}),
+                ]
+                self.assertEqual(self.api.request(path, **kwargs), {"id": "ok"})
+                self.assertEqual(self.delays(), [9, 2.25, 4.25])
+                self.assertEqual(self.send.call_args_list, [self.send.call_args] * 4)
+                self.assertNotIn("private", str(self.stderr.mock_calls))
+
+    def test_read_outage_bounded(self):
+        self.send.side_effect = requests.ReadTimeout()
+        with self.assertRaises(merge.SystemFailure):
+            self.api.request("/primary")
+        self.assertEqual(self.send.call_count, 8)
+        self.assertEqual(self.delays(), [1.25, 2.25, 4.25, 8.25, 16.25, 32.25, 64.25])
+
+    def test_read_recovers(self):
+        self.send.side_effect = [
+            requests.ConnectionError(),
+            reply(503, retry_after="bad"),
+            requests.ReadTimeout(),
+            reply(data={"id": "ok"}),
+        ]
+        self.assertEqual(self.api.request("/cal"), {"id": "ok"})
+        self.assertEqual(self.delays(), [1.25, 2.25, 4.25])
+
+    def test_http_date(self):
+        with patch("merge.datetime") as clock:
+            from datetime import datetime
+
+            clock.now.return_value = datetime(2026, 1, 1, tzinfo=merge.UTC)
+            self.assertEqual(
+                merge.retry_after_seconds(
+                    reply(429, retry_after="Thu, 01 Jan 2026 00:00:35 GMT")
+                ),
+                35,
+            )
+
+    def test_permanent_errors_without_retry(self):
+        for status, reason, error in [
+            (400, "invalid", RuntimeError),
+            (401, "authError", merge.SystemFailure),
+            (403, "forbidden", merge.SystemFailure),
+            (403, "dailyLimitExceeded", merge.SystemFailure),
+        ]:
+            self.send.return_value = reply(status, {"reason": reason})
+            with self.assertRaises(error):
+                self.api.request("/cal/events/import", body={"iCalUID": "x"})
+        self.sleep.assert_not_called()
+
+    def test_recolor_lost_response(self):
+        old = {"id": "event", "etag": "v1", "iCalUID": "uid"}
+        self.send.side_effect = [
+            requests.ReadTimeout(),
+            reply(data=dict(old, etag="v2", eventLabelId="red")),
+        ]
+        merge.recolor_event(self.api, "/cal/events/event", old, "red")
+        self.assertEqual(self.methods(), ["PATCH", "GET"])
+        self.assertEqual(self.delays(), [1.25])
+
+    def test_recolor_refreshes_before_retry(self):
+        old = {"id": "event", "etag": "v1", "iCalUID": "uid"}
+        self.send.side_effect = [
+            reply(503, retry_after="10"),
+            reply(data=dict(old, etag="v2")),
+            reply(data={"eventLabelId": "blue"}),
+        ]
+        self.assertTrue(merge.recolor_event(self.api, "/cal/events/event", old, "blue"))
+        self.assertEqual(self.methods(), ["PATCH", "GET", "PATCH"])
+        self.assertEqual(self.send.call_args.kwargs["headers"], {"If-Match": "v2"})
+        self.assertEqual(self.delays(), [10])
+
+    def test_recolor_respects_concurrent_edit(self):
+        old = {"id": "event", "etag": "v1"}
+        self.send.side_effect = [
+            requests.ReadTimeout(),
+            reply(data=dict(old, etag="v2", colorId="7")),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "color changed"):
+            merge.recolor_event(self.api, "/cal/events/event", old, "red")
+        self.assertEqual(self.methods(), ["PATCH", "GET"])
+
+    def test_label_update_final_response_lost(self):
+        cal = {"id": "cal", "etag": "v1"}
+        label = {"id": "blue", "name": "Blue", "backgroundColor": "#112233"}
+        changed = dict(cal, etag="v2", labelProperties={"eventLabels": [label]})
+        self.send.side_effect = [
+            requests.ReadTimeout(),
+            reply(data=cal),
+            requests.ReadTimeout(),
+            reply(data=cal),
+            requests.ReadTimeout(),
+            reply(data=changed),
+        ]
+        self.assertEqual(
+            merge.update_labels(self.api, "/cal", cal, [{"label": label}]), [label]
+        )
+        self.assertEqual(self.methods(), ["PATCH", "GET"] * 3)
+        self.assertEqual(self.delays(), [1.25, 2.25, 4.25])
+
+    def test_insert_committed(self):
+        body = {"id": "stable"}
+        self.send.side_effect = [requests.ReadTimeout(), reply(data=body)]
+        self.assertEqual(self.api.request("/cal/events", body=body), body)
+        self.assertEqual(self.methods(), ["POST", "GET"])
+        self.assertTrue(self.send.call_args.args[1].endswith("/cal/events/stable"))
+
+    def test_insert_missing_then_conflict(self):
+        body = {"id": "stable"}
+        self.send.side_effect = [
+            requests.ReadTimeout(),
+            reply(404),
+            reply(409),
+            reply(data=body),
+        ]
+        self.assertEqual(self.api.request("/cal/events", body=body), body)
+        self.assertEqual(self.methods(), ["POST", "GET", "POST", "GET"])
+        self.assertEqual(self.send.call_args_list[0], self.send.call_args_list[2])
+
+    def test_meeting_recovery_with_pagination(self):
+        body = {"iCalUID": "uid"}
+        copy = dict(body, id="google")
+        self.send.side_effect = [
+            requests.ConnectTimeout(),
+            requests.ReadTimeout(),
+            reply(data={}),
+            reply(data={"nextPageToken": "p"}),
+            reply(data={"items": [copy]}),
+        ]
+        self.assertEqual(self.api.request("/cal/events/import", body=body), copy)
+        self.assertEqual(self.methods(), ["POST", "POST", "GET", "GET", "GET"])
+        self.assertEqual(self.send.call_args.kwargs["params"]["iCalUID"], "uid")
+        self.assertEqual(self.send.call_args.kwargs["params"]["pageToken"], "p")
+
+    def test_uncertain_meeting_no_replay(self):
+        self.send.side_effect = [
+            reply(504),
+            reply(data={}),
+            reply(data={}),
+            reply(data={}),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "Unconfirmed meeting import") as ctx:
+            self.api.request("/cal/events/import", body={"iCalUID": "uid"})
+        self.assertNotIsInstance(ctx.exception, merge.SystemFailure)
+        self.assertEqual(self.methods(), ["POST", "GET", "GET", "GET"])
+        self.assertEqual(self.delays(), [1.25, 2.25, 4.25])

@@ -107,9 +107,21 @@ Start in a fresh directory. Copy your exports and (if applicable) colors.json an
 - There is no automatic rollback. A partial run can be resumed. Do not delete the primary calendar or clear its events to start over. Keep the original exports and state. If you need to undo changes, inspect the imported event IDs and the previous colors first.
 - The automated tests use synthetic events and mock services. To run the included offline tests, use `python -m unittest -v`. The optional iCloud test requires caldav.
 
+### Network timeouts and rate limits
+
+Calendar reads and writes retry explicit rate limits (HTTP 429 and HTTP 403 with `rateLimitExceeded`, `userRateLimitExceeded` or `quotaExceeded`). The importer waits 1, 2, 4, 8, 16, 32 and 64 seconds plus up to a second of random jitter per retry. A longer Google `Retry-After` takes precedence. The terminal shows the reason and delay without event details. Retry waits count toward elapsed time and ETA. Reads also retry connection errors, timeouts and transient server failures. Persistent rate limits or read failures stop the run after seven retries. Authentication and permission failures do not use this backoff.
+
+If a connection times out before it opens, the importer can retry directly. When a write may have reached Google, it waits and checks the destination first.
+
+- Recolors and calendar label changes refresh the resource and check for concurrent edits before another conditional write. They allow up to three conditional attempts, each with its own rate-limit handling.
+- Ordinary copies are looked up by their stable event ID. A missing event can be retried with the same ID.
+- Meeting copies are looked up by their migration iCalUID up to three times. An unconfirmed import is logged and left for final verification while the remaining records continue. This avoids sending another copy while the first request might still complete.
+
+After an interruption, keep the exports, `destination.json` and any `skip-reviewed.json` in place. Once connectivity or quota has recovered, rerun the same apply command with the same account. The importer checks Google again and calculates the remaining writes. No manual progress offset is needed.
+
 ### Resuming after HTTP 412
 
-Keep destination.json and all inputs unchanged. Run the same apply command and select the same account. A conditional label write that receives HTTP 412 now refreshes the resource and retries up to twice if safe. A changed identity, cancellation, or competing color change stops the run for inspection. For repeated errors, check the operation named in the message. See the progress and recovery notes below. Partial writes from earlier runs remain in Google.
+Keep destination.json and all inputs unchanged. Run the same apply command and select the same account. A conditional label write that receives HTTP 412 now refreshes the resource and retries up to twice if safe. A changed identity, cancellation, or competing color change blocks that edit for inspection. For repeated errors, check the operation named in the message. See the progress and recovery notes below. Partial writes from earlier runs remain in Google.
 
 ### Gmail-generated events
 

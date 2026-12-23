@@ -3,18 +3,20 @@
 import argparse
 import errno
 import functools
-import tempfile
-from contextlib import contextmanager
 import hashlib
 import html
 import json
 import os
+import random
 import re
 import sys
+import tempfile
 import time
 import uuid
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import quote, unquote
 from zoneinfo import ZoneInfo
@@ -661,6 +663,7 @@ def category(item):
         "failedPrecondition",
         "conditionNotMet",
         "rateLimitExceeded",
+        "userRateLimitExceeded",
         "quotaExceeded",
         "invalidAttendeeEmail",
         "timeRangeEmpty",
@@ -679,6 +682,7 @@ def category(item):
             + (" / " + reason[1] if reason and reason[1] in known else "")
         )
     for phrase, label in [
+        ("Unconfirmed meeting import", "Unconfirmed meeting import"),
         ("every guest", "Guest mismatch"),
         ("different organizer", "Organizer mismatch"),
         ("existing event label", "Label mismatch"),
@@ -766,6 +770,68 @@ def preview(rows, notes, problems, tz):
         print("BLOCKED:", p)
 
 
+class MissingResource(RuntimeError):
+    """A lookup returned HTTP 404."""
+
+
+class UncertainWrite(RuntimeError):
+    """Refresh the resource before retrying a conditional write."""
+
+    def __init__(self, reason, retry_after):
+        super().__init__(reason)
+        self.retry_after = retry_after
+
+
+MAX_RETRIES = 7
+
+
+def retry_after_seconds(response):
+    value = response.headers.get("Retry-After") if response is not None else None
+    if not isinstance(value, str):
+        return 0
+    try:
+        return max(0, int(value))
+    except ValueError:
+        try:
+            return max(
+                0, (parsedate_to_datetime(value) - datetime.now(UTC)).total_seconds()
+            )
+        except (ValueError, TypeError, OverflowError):
+            return 0
+
+
+def backoff(attempt, reason, action, retry_after=0):
+    delay = max(min(2**attempt, 64) + random.random(), retry_after)
+    print(
+        f"\n{reason}. Waiting {delay:.1f}s before {action}.",
+        file=sys.stderr,
+        flush=True,
+    )
+    time.sleep(delay)
+
+
+def refresh_after_conflict(api, path, attempt, exc):
+    if isinstance(exc, UncertainWrite):
+        backoff(attempt, str(exc), "checking the write", exc.retry_after)
+    else:
+        time.sleep(0.4 * (attempt + 1))
+    return api.request(path)
+
+
+def rate_limited(response):
+    if response.status_code == 429:
+        return True
+    if response.status_code != 403:
+        return False
+    return bool(
+        re.search(
+            r'"reason"\s*:\s*"(?:userRateLimitExceeded|rateLimitExceeded|quotaExceeded)"',
+            response.text,
+            re.IGNORECASE,
+        )
+    )
+
+
 class StaleVersion(RuntimeError):
     """A conditional Google write returned HTTP 412."""
 
@@ -786,9 +852,8 @@ def recolor_event(api, path, old, label):
                 eventLabelVersion=1,
                 sendUpdates="none",
             )
-        except StaleVersion as exc:
-            time.sleep(0.4 * (attempt + 1))
-            fresh = api.request(path)
+        except (StaleVersion, UncertainWrite) as exc:
+            fresh = refresh_after_conflict(api, path, attempt, exc)
             if (
                 fresh.get("status") == "cancelled"
                 or any(
@@ -815,7 +880,7 @@ def recolor_event(api, path, old, label):
             )
         return True
     raise RuntimeError(
-        "Repeated HTTP 412 during event recolor after refreshing the version. Event ID "
+        "Could not confirm event recolor after three conditional attempts. Event ID "
         + old["id"]
     )
 
@@ -843,13 +908,16 @@ def update_labels(api, path, cal, rows):
                 etag=cal["etag"],
             )
             return merged
-        except StaleVersion:
-            time.sleep(0.4 * (attempt + 1))
-            fresh = api.request(path)
+        except (StaleVersion, UncertainWrite) as exc:
+            fresh = refresh_after_conflict(api, path, attempt, exc)
             if fresh.get("id") != cal.get("id"):
                 raise RuntimeError("Calendar identity changed during label update.")
+            if fresh.get("labelProperties", {}).get("eventLabels", []) == merged:
+                return merged
             cal = fresh
-    raise RuntimeError("Repeated HTTP 412 during calendar label update.")
+    raise RuntimeError(
+        "Could not confirm calendar labels after three conditional attempts."
+    )
 
 
 class Google:
@@ -868,108 +936,141 @@ class Google:
     def request(self, path="", body=None, *, method=None, etag=None, **params):
         import requests
 
-        for attempt in range(6):
+        method = method or ("POST" if body is not None else "GET")
+        for attempt in range(MAX_RETRIES + 1):
+            res = None
+            uncertain = False
             try:
                 res = self.session.request(
-                    method or ("POST" if body else "GET"),
+                    method,
                     API + path,
                     params=params,
                     headers={"If-Match": etag} if etag else {},
                     json=body,
                     timeout=60,
                 )
-            except (requests.Timeout, requests.ConnectionError):
-                if (
-                    path.endswith("/import")
-                    or method == "PATCH"
-                    or not path
-                    or attempt == 5
-                ):
-                    raise
-            else:
-                if res.status_code == 412:
-                    if method == "PATCH" and etag:
-                        raise StaleVersion("Google HTTP 412 on conditional patch")
-                    operation = (
-                        "meeting import"
-                        if path.endswith("/import")
-                        else ("event insertion" if body else "read")
-                    )
-                    raise RuntimeError(
-                        "Google HTTP 412 during "
-                        + operation
-                        + " (no If-Match header). "
-                        + res.text[:480]
-                    )
-                if res.ok:
+                if res.status_code == 412 and method == "PATCH" and etag:
+                    raise StaleVersion("Google HTTP 412 on conditional patch")
+                if 200 <= res.status_code < 300:
                     return res.json()
+            except requests.exceptions.SSLError as exc:
+                raise SystemFailure(
+                    "TLS connection failed. Check the network and certificates."
+                ) from exc
+            except requests.ConnectTimeout:
+                # The connection was never established, so even an import can retry.
+                reason = "Connection timed out"
+            except (
+                requests.Timeout,
+                requests.ConnectionError,
+                requests.exceptions.ChunkedEncodingError,
+                requests.exceptions.JSONDecodeError,
+            ) as exc:
+                reason = f"Network or response error ({type(exc).__name__})"
+                uncertain = method != "GET"
+            else:
                 if (
                     res.status_code == 409
+                    and method == "POST"
                     and path.endswith("/events")
-                    and body
-                    and method != "PATCH"
                 ):
-                    return self.request(path + "/" + body["id"])
-                detail = res.text[:480]
-                if (
-                    res.status_code in (401, 429)
-                    or res.status_code >= 500
-                    or (
-                        res.status_code == 403
-                        and not any(
-                            reason in res.text
-                            for reason in (
-                                "forbiddenForNonOrganizer",
-                                "eventTypeRestriction",
-                                "lockedEvent",
-                                "privateExtendedProperty",
-                            )
-                        )
-                    )
+                    return self.request(path + "/" + quote(body["id"], safe=""))
+                if rate_limited(res):
+                    reason = f"Google HTTP {res.status_code} rate limit"
+                elif res.status_code in (408, 500, 502, 503, 504):
+                    reason = f"Google HTTP {res.status_code}"
+                    uncertain = method != "GET"
+                else:
+                    self._raise_error(res, method, path)
+
+            wait = retry_after_seconds(res)
+            if uncertain:
+                if method == "PATCH" and etag:
+                    # Callers compare identity, colors and the new ETag before retrying.
+                    raise UncertainWrite(reason, wait)
+                if path.endswith("/import"):
+                    return self._find_import(path, body["iCalUID"], reason, wait)
+                if not (
+                    method == "POST" and path.endswith("/events") and body.get("id")
                 ):
-                    if (
-                        res.status_code == 401
-                        or attempt == 5
-                        or path.endswith("/import")
-                        or method == "PATCH"
-                        or (
-                            res.status_code == 403
-                            and "ratelimit" not in res.text.lower()
-                        )
-                    ):
-                        raise SystemFailure(f"Google HTTP {res.status_code} {detail}")
-                if res.status_code == 400 and "eventTypeRestriction" in res.text:
-                    op = (
-                        "meeting import"
-                        if path.endswith("/import")
-                        else (
-                            "event insertion"
-                            if path.endswith("/events")
-                            else (
-                                "event label update"
-                                if "/events/" in path
-                                else "calendar metadata update"
-                            )
-                        )
+                    raise SystemFailure(f"{reason}. Cannot safely repeat this write.")
+                backoff(attempt, reason, "checking the new event", wait)
+                try:
+                    return self.request(path + "/" + quote(body["id"], safe=""))
+                except MissingResource:
+                    # Retry only with the original deterministic event ID.
+                    pass
+            if attempt == MAX_RETRIES:
+                raise SystemFailure(f"{reason}. Retry limit reached for {method}.")
+            if not uncertain:
+                backoff(
+                    attempt, reason, f"{method} retry {attempt + 1}/{MAX_RETRIES}", wait
+                )
+
+    def _find_import(self, path, uid, reason, wait):
+        # Google assigns the ID. A lost response is not proof that the POST failed.
+        for attempt in range(3):
+            backoff(
+                attempt,
+                reason,
+                "checking the meeting import",
+                wait if attempt == 0 else 0,
+            )
+            copies = inventory(self, path.removesuffix("/import"), iCalUID=uid)
+            matches = [
+                e
+                for e in copies.values()
+                if e.get("iCalUID") == uid and not e.get("recurringEventId")
+            ]
+            if len(matches) == 1:
+                return matches[0]
+            if matches:
+                raise RuntimeError(
+                    "Multiple copies found after uncertain meeting import."
+                )
+        raise RuntimeError(
+            f"Unconfirmed meeting import after {reason}. Deferred to verification."
+        )
+
+    @staticmethod
+    def _raise_error(res, method, path):
+        detail = res.text[:480]
+        status = res.status_code
+        if status == 404 and method == "GET":
+            raise MissingResource(f"Google HTTP 404 {detail}")
+        if (
+            status == 401
+            or status >= 500
+            or (
+                status == 403
+                and not any(
+                    code in res.text
+                    for code in (
+                        "forbiddenForNonOrganizer",
+                        "eventTypeRestriction",
+                        "lockedEvent",
+                        "privateExtendedProperty",
                     )
-                    raise RuntimeError(f"Google HTTP 400 during {op}: {detail}")
-                if (
-                    not (
-                        res.status_code in (429, 500, 502, 503, 504)
-                        or (res.status_code == 403 and "ratelimit" in detail.lower())
-                    )
-                    or path.endswith("/import")
-                    or method == "PATCH"
-                    or not path
-                    or attempt == 5
-                ):
-                    raise RuntimeError(f"Google HTTP {res.status_code} {detail}")
-            time.sleep(2**attempt)
-        raise RuntimeError("Google unavailable")
+                )
+            )
+        ):
+            raise SystemFailure(f"Google HTTP {status} {detail}")
+        if method == "GET":
+            operation = "read"
+        elif path.endswith("/import"):
+            operation = "meeting import"
+        elif path.endswith("/events"):
+            operation = "event insertion"
+        elif "/events/" in path:
+            operation = "event label update"
+        else:
+            operation = "calendar metadata update"
+        raise RuntimeError(f"Google HTTP {status} during {operation}: {detail}")
 
 
-def inventory(api, path):
+def inventory(api, path, **filters):
     params = {
+        **filters,
         "maxResults": 2500,
         "singleEvents": "false",
         "showDeleted": "false",
@@ -1594,4 +1695,4 @@ if __name__ == "__main__":
         print(exc, file=sys.stderr)
         sys.exit(3)
     except (Exception, KeyboardInterrupt) as exc:
-        sys.exit("Stopped. Keep destination.json to resume. " + str(exc))
+        sys.exit("\nStopped. Keep destination.json to resume. " + str(exc))
