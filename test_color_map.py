@@ -85,14 +85,73 @@ class ColorTests(unittest.TestCase):
             {r["label"]["id"] for r in mapped},
         )
 
+    def test_init_without_zone_or_event_parsing(self):
+        folder = Path("exports")
+        folder.mkdir()
+        (folder / "Custom.ICS").write_bytes(
+            b"BEGIN:VCALENDAR\r\nCOLOR:#FFFFFF\r\n"
+            b"X-APPLE-CALENDAR-COLOR:#ff75\r\n 37FF\r\n"
+            b"BEGIN:VEVENT\r\nCOLOR:#123456\r\nDTSTART:invalid\xff\r\n"
+        )
+        (folder / "Other.ics").write_bytes(
+            b"BEGIN:VCALENDAR\nX-WR-CALNAME:Long\n continuation\ncolor;VALUE=TEXT:#123456\nBEGIN:VTIMEZONE\n"
+        )
+        with (
+            patch.object(merge.sys, "argv", ["merge.py", "color-init"]),
+            patch("merge.plan", side_effect=AssertionError),
+            patch("merge.Calendar.from_ical", side_effect=AssertionError),
+            patch("merge.Google", side_effect=AssertionError),
+            patch("merge.ZoneInfo", side_effect=AssertionError),
+        ):
+            merge.main()
+        config = merge.json.loads(merge.COLOR_MAP.read_bytes())
+        self.assertEqual(
+            {f: config["colors"][n] for f, n in config["files"].items()},
+            {"Custom.ICS": "#FF7537", "Other.ics": "#123456"},
+        )
+
+    def test_init_cached_colors_skip_file_reads_and_accept_legacy_tz(self):
+        merge.save(merge.COLORS, {"a.ics": "#abcdef", "b.ics": "#ABCDEF"})
+        with (
+            patch.object(
+                merge.sys,
+                "argv",
+                ["merge.py", "color-init", "--folder", ".", "--tz", TZ],
+            ),
+            patch("merge.export_header_color", side_effect=AssertionError),
+        ):
+            merge.main()
+        config = merge.json.loads(merge.COLOR_MAP.read_bytes())
+        self.assertEqual(list(config["colors"].values()), ["#ABCDEF"])
+        self.assertEqual(config["files"]["a.ics"], config["files"]["b.ics"])
+
+    def test_init_ignores_event_color(self):
+        merge.COLORS.unlink()
+        Path("a.ics").write_text(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nCOLOR:#112233\nEND:VEVENT\nEND:VCALENDAR\n"
+        )
+        with self.assertRaisesRegex(ValueError, "a.ics needs"):
+            merge.init_colors(Path("."))
+        self.assertFalse(merge.COLOR_MAP.exists())
+
+    def test_other_modes_still_require_zone(self):
+        for mode in ("preview", "apply", "color-audit", "color-fix"):
+            with (
+                patch.object(merge.sys, "argv", ["merge.py", mode]),
+                patch("merge.sys.stderr", new_callable=io.StringIO) as err,
+                self.assertRaises(SystemExit),
+            ):
+                merge.main()
+            self.assertIn("--tz is required", err.getvalue())
+
     def test_creator_validates(self):
-        merge.init_colors(self.rows)
+        merge.init_colors(Path("."))
         self.assertEqual(
             [r["label"]["backgroundColor"] for r in merge.mapped_rows(self.rows)],
             [r["label"]["backgroundColor"] for r in self.rows],
         )
         with self.assertRaises(ValueError):
-            merge.init_colors(self.rows)
+            merge.init_colors(Path("."))
         for bad in [
             {"colors": {}, "files": {"a.ics": "Blue"}},
             {"colors": {"Blue": "bad"}, "files": {}},

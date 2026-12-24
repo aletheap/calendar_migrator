@@ -109,10 +109,10 @@ Keep the original exports, filenames, `colors.json`, review decisions and `desti
 ### 1. Generate a starter map offline
 
 ```sh
-python merge.py color-init --tz America/Los_Angeles
+python merge.py color-init
 ```
 
-This creates `color-map.json` once, with one entry per export. Names are suggestions based on hue. Identical hex values share a name. Edit the names, hex codes and filename assignments locally. For example, two files can share Orange even if one export used a different color.
+This creates `color-map.json` once, with one entry per export. It uses the saved color in `colors.json` when available. Otherwise it reads just the calendar header, stopping before any events. No time zone or Google sign-in is needed. Use `--folder` to select a different export directory. Names are suggestions based on hue. Identical hex values share a name. Edit the names, hex codes and filename assignments locally. For example, two files can share Orange even if one export used a different color.
 
 ```json
 {

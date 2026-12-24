@@ -416,13 +416,25 @@ def series(group, zone, label, source, uid, notes):
     return [body] + copies
 
 
-def plan(folder, tz, *, persist=True):
-    zone = ZoneInfo(tz)
+def export_files(folder):
     files = sorted(
         p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".ics"
     )
     if not files:
         raise ValueError("No .ics files found in " + str(folder))
+    return files
+
+
+def calendar_rgb(raw):
+    value = str(raw).strip()
+    if re.fullmatch(r"#[a-fA-F0-9]{6}(?:[a-fA-F0-9]{2})?", value):
+        return value[:7].upper()
+    return ""
+
+
+def plan(folder, tz, *, persist=True):
+    zone = ZoneInfo(tz)
+    files = export_files(folder)
     if len(files) > 200:
         raise ValueError("Google allows 200 labels per calendar")
     colors = json.loads(COLORS.read_text("utf8")) if COLORS.exists() else {}
@@ -453,11 +465,8 @@ def plan(folder, tz, *, persist=True):
             n += 1
             name = base[:44] + f" ({n})"
         names.add(name.casefold())
-        raw = str(cal.get("X-APPLE-CALENDAR-COLOR") or cal.get("COLOR") or "").strip()
-        apple = (
-            raw[:7].upper()
-            if re.fullmatch(r"#[a-fA-F0-9]{6}(?:[a-fA-F0-9]{2})?", raw)
-            else ""
+        apple = calendar_rgb(
+            cal.get("X-APPLE-CALENDAR-COLOR") or cal.get("COLOR") or ""
         )
         colors.setdefault(src, apple)
         color = str(colors[src]).strip().upper()
@@ -1527,14 +1536,53 @@ def unique_keys(items):
     return result
 
 
-def init_colors(rows):
+def export_header_color(path):
+    # VCALENDAR properties precede its components. Stop at the first component
+    # so even a large or malformed event body never reaches the parser.
+    from icalendar.parser import Contentline
+
+    header = {}
+    with path.open("rb") as stream:
+        if (
+            stream.readline().removeprefix(b"\xef\xbb\xbf").strip().upper()
+            != b"BEGIN:VCALENDAR"
+        ):
+            raise ValueError(f"{path.name}: missing VCALENDAR header")
+        pending = b""
+        for line in stream:
+            if line.startswith((b" ", b"\t")):
+                if pending:
+                    pending += line[1:].rstrip(b"\r\n")
+                continue
+            if pending:
+                name, _, value = Contentline(pending.decode("utf8")).parts()
+                header[name.upper()] = value
+            if line.upper().startswith((b"BEGIN:", b"END:")):
+                break
+            pending = (
+                line.rstrip(b"\r\n")
+                if line.upper().startswith((b"X-APPLE-CALENDAR-COLOR", b"COLOR"))
+                else b""
+            )
+    return calendar_rgb(
+        header.get("X-APPLE-CALENDAR-COLOR") or header.get("COLOR") or ""
+    )
+
+
+def init_colors(folder):
     import colorsys
 
     if COLOR_MAP.exists():
         raise ValueError("Keeping existing color-map.json. Edit it directly.")
+    colors = json.loads(COLORS.read_text("utf8")) if COLORS.exists() else {}
     palette, files, by_hex = {}, {}, {}
-    for row in rows:
-        value = row["label"]["backgroundColor"]
+    for path in export_files(folder):
+        if path.name in colors:
+            value = str(colors[path.name]).strip().upper()
+        else:
+            value = export_header_color(path)
+        if not HEX.fullmatch(value):
+            raise ValueError(f"{path.name} needs a #RRGGBB value in colors.json")
         if value not in by_hex:
             h, s, v = colorsys.rgb_to_hsv(*(x / 255 for x in bytes.fromhex(value[1:])))
             name = next(
@@ -1565,7 +1613,7 @@ def init_colors(rows):
                 name = f"{base} {index}"
             by_hex[value] = name
             palette[name] = value
-        files[row["file"]] = by_hex[value]
+        files[path.name] = by_hex[value]
     save(COLOR_MAP, {"colors": palette, "files": files})
     print(
         f"Created color-map.json with {len(palette)} suggested names for {len(files)} files. Review before use. No Google connection."
@@ -1965,9 +2013,6 @@ def color_command(args):
     rows, _, problems = plan(args.folder, args.tz, persist=False)
     if problems:
         raise ValueError("Resolve export problems with preview first.")
-    if args.mode == "color-init":
-        init_colors(rows)
-        return
     saved = json.loads(STATE.read_bytes())
     fingerprint, reviewed = plan_identity(
         rows, args.tz, args.primary_source, args.skip_reviewed
@@ -2922,8 +2967,7 @@ def migrate():
     )
     p.add_argument(
         "--tz",
-        required=True,
-        help="IANA time zone for floating times; destination settings are unchanged",
+        help="IANA time zone for floating times (required except for color-init)",
     )
     p.add_argument("--folder", type=Path, default=Path("exports"))
     p.add_argument(
@@ -2976,10 +3020,12 @@ def migrate():
         p.error("--cooldowns must be nonnegative")
     if args.review_new and (args.mode != "apply" or not args.skip_reviewed):
         p.error("--review-new requires apply --skip-reviewed")
+    if args.mode == "color-init":
+        return init_colors(args.folder)
+    if not args.tz:
+        p.error("--tz is required for this command")
     if args.mode.startswith("color-"):
-        if args.mode != "color-init" and not (
-            args.primary_source or args.primary_not_exported
-        ):
+        if not (args.primary_source or args.primary_not_exported):
             p.error("Use your original --primary-source or --primary-not-exported.")
         return color_command(args)
     rows, notes, problems = plan(args.folder, args.tz)
