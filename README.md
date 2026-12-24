@@ -157,6 +157,21 @@ The audit requests read-only access to the original account. It reads the entire
 
 The private local `color-audit.json` includes titles, starts, Google IDs, source evidence, current and expected labels, and status. Keep it private. The optional `color-find` command searches that snapshot by title offline. It also shows other files with the same source UID. A label name or a similar title alone never establishes the source. If the export itself puts the appointment in an unexpected file, investigate before repairing. A file mapping applies to all eligible records from that file.
 
+### Inspect a specific event and its parent
+
+Use the existing `color-audit.json` and `destination.json` from the migration folder. No fresh audit is needed. Run one of these commands.
+
+```sh
+python merge.py color-inspect
+python merge.py color-inspect --unknown
+```
+
+The first command prompts for a title or substring locally. Pick a record by number if several match. The second inspects every record marked `unknown source` in the last audit. Use `--folder` if the original exports are outside `exports/`. Neither command needs a time zone, primary filename or reviewed-exclusion flags.
+
+Choose the original Google account. The command checks the account before requesting any event, uses read-only access and leaves files unchanged. It retrieves each selected Google record by ID and follows its live parent link if present. Output includes the original occurrence time when available, the parent start, recurrence rules, color information, migration metadata and matching export filenames. It compares the Google iCalUID, stored source UID hash and deterministic master ID with local exports. A title-only match is a hint and cannot establish a source. A missing parent link alone does not prove an event was detached. The selected record could itself be a series master.
+
+The output is private. It can include titles, dates, rules and filenames, but omits raw Google IDs, UIDs, hashes, descriptions and attendees. Search covers the audit snapshot, so ordinary repetitions may appear only under the series master. If a record is unavailable, refresh the audit before drawing conclusions.
+
 ### 3. Repair and verify
 
 ```sh

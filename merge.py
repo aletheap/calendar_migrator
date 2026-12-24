@@ -2047,6 +2047,224 @@ def run_colors(api, rows, saved, excluded, args):
     print("All matched, eligible records have the expected colors.")
 
 
+INSPECT_FIELDS = (
+    "id,iCalUID,status,start,recurringEventId,originalStartTime,recurrence,"
+    "eventLabelId,colorId,extendedProperties"
+)
+
+
+def inspect_selection(report, unknown):
+    if unknown:
+        return [row for row in report if row.get("status") == "unknown source"]
+    query = input("Event title or part of it (local search): ").strip().casefold()
+    if not query:
+        return []
+    matches = [row for row in report if query in row["summary"].casefold()]
+    if len(matches) <= 1:
+        return matches
+    for i, row in enumerate(matches, 1):
+        print(
+            f"{i:4}  {row['summary']!r}  {inspect_start(row.get('start'))}  {row['status']}"
+        )
+    answer = input("Choose a record number or press Return to cancel: ").strip()
+    if not answer:
+        return []
+    if not answer.isdecimal() or not 1 <= int(answer) <= len(matches):
+        raise DiagnosticError("Invalid selection. No Google connection.")
+    return [matches[int(answer) - 1]]
+
+
+def inspect_start(start):
+    start = start or {}
+    return repr(start.get("date", start.get("dateTime", "unavailable")))
+
+
+def inspect_exports(folder):
+    # Compare original UIDs directly, including files with overlapping UIDs.
+    # A title is only a search hint. Never use it as migration identity.
+    sources = []
+    for path in export_files(folder):
+        cal = Calendar.from_ical(path.read_bytes())
+        if cal.name != "VCALENDAR" or cal.errors:
+            raise DiagnosticError(
+                "Could not read an original calendar. Check the export folder."
+            )
+        for event in cal.walk("VEVENT"):
+            uid = str(event.get("UID", "")).strip()
+            if not uid:
+                continue
+            start = getattr(event.get("DTSTART"), "dt", None)
+            sources.append(
+                (
+                    path.name,
+                    uid,
+                    str(event.get("SUMMARY", "")).casefold(),
+                    "RECURRENCE-ID" in event,
+                    start.isoformat() if start else "unavailable",
+                    [rule.to_ical().decode() for rule in many(event, "RRULE")],
+                )
+            )
+    return sources
+
+
+def inspect_get(api, path, gid):
+    if not isinstance(gid, str) or not gid or gid in (".", ".."):
+        raise DiagnosticError("Invalid event ID in audit or parent link.")
+    try:
+        item = api.request(path + "/" + quote(gid, safe=""), fields=INSPECT_FIELDS)
+    except MissingResource:
+        return None
+    if item.get("id") != gid:
+        raise DiagnosticError(
+            "Google returned a different event ID. Inspection stopped."
+        )
+    return item
+
+
+def describe_live(label, item, palette, exports):
+    if item is None:
+        print(f"{label} unavailable (not found or inaccessible).")
+        return
+    rules = item.get("recurrence", [])
+    print(
+        f"{label} · {item.get('status', 'unspecified')!r} · start {inspect_start(item.get('start'))}"
+    )
+    print("  Parent link", "present" if item.get("recurringEventId") else "absent")
+    if item.get("originalStartTime"):
+        print("  Original occurrence start", inspect_start(item["originalStartTime"]))
+    print(
+        "  Own recurrence rules",
+        [r for r in rules if r.startswith(("RRULE:", "EXRULE:"))]
+        or ("date list only" if rules else "none"),
+    )
+    lid = item.get("eventLabelId")
+    if lid in palette:
+        color = palette[lid]
+        print(f"  Color label {color.get('name')!r} {color.get('backgroundColor')!r}")
+    elif lid:
+        print("  Label ID present but absent from the current palette")
+    elif item.get("colorId"):
+        print("  Legacy color", repr(item["colorId"]))
+    else:
+        print("  No explicit color returned")
+    src, uid_hash, slot = source_key(
+        item.get("extendedProperties", {}).get("private", {})
+    )
+    if any((src, uid_hash, slot)):
+        print(
+            f"  Migration metadata · file {src!r} · occurrence {slot!r} · UID hash {'present' if uid_hash else 'absent'}"
+        )
+        if uid_hash:
+            files = {f for f, uid, *_ in exports if digest(uid) == uid_hash}
+            print("  Source UID hash matches", sorted(files) or "no export")
+    else:
+        print("  Migration metadata absent")
+    if item.get("iCalUID"):
+        files = {f for f, uid, *_ in exports if item["iCalUID"] == uid}
+        print("  Google iCalUID matches", sorted(files) or "no export")
+    else:
+        print("  Google iCalUID absent")
+
+
+def inspect_record(api, path, row, by_id, palette, exports):
+    print(
+        f"Audit · {row['summary']!r} · {inspect_start(row.get('start'))} · {row['status']}"
+    )
+    item = inspect_get(api, path, row["google_id"])
+    describe_live("Event", item, palette, exports)
+    if not item:
+        return
+    parent = None
+    parent_id = item.get("recurringEventId")
+    if parent_id:
+        audited = by_id.get(parent_id)
+        print(
+            "Parent in previous audit",
+            f"{audited['status']} · source {audited.get('source')!r}"
+            if audited
+            else "no",
+        )
+        parent = inspect_get(api, path, parent_id)
+        describe_live("Parent series", parent, palette, exports)
+        if parent and item.get("iCalUID") and parent.get("iCalUID"):
+            print(
+                "  Event and parent iCalUIDs",
+                "match" if item["iCalUID"] == parent["iCalUID"] else "differ",
+            )
+    live = [x for x in (item, parent) if x]
+    uids = {x.get("iCalUID") for x in live}
+    hashes = {
+        source_key(x.get("extendedProperties", {}).get("private", {}))[1] for x in live
+    }
+    ids = {inventory_key(x) for x in live}
+    for name, uid, title, exception, start, rules in exports:
+        if exception:
+            continue
+        evidence = []
+        if uid in uids:
+            evidence.append("iCalUID")
+        if hashes - {None} and digest(uid) in hashes:
+            evidence.append("source UID hash")
+        if "ac" + digest([name, uid, ""]) in ids:
+            evidence.append("import ID")
+        if not evidence and title != row["summary"].casefold():
+            continue
+        print(
+            f"Export {name!r} · start {start} · RRULE {rules or 'none'} · {', '.join(evidence) or 'title only'}"
+        )
+
+
+def inspect_cli():
+    p = argparse.ArgumentParser(
+        description="Read-only event and parent lookup from the last color audit."
+    )
+    p.add_argument("--folder", type=Path, default=Path("exports"))
+    p.add_argument(
+        "--unknown",
+        action="store_true",
+        help="Inspect all unknown-source entries from the last color audit.",
+    )
+    args = p.parse_args(sys.argv[2:])
+    if not COLOR_REPORT.exists() or not STATE.exists():
+        raise SystemExit("Use the original migration folder and run color-audit first.")
+    try:
+        report = json.loads(COLOR_REPORT.read_bytes())
+        selected = inspect_selection(report, args.unknown)
+        if not selected:
+            print("No records selected. No Google connection.")
+            return
+        by_id = {r["google_id"]: r for r in report}
+        owner = json.loads(STATE.read_bytes())["id"]
+        exports = inspect_exports(args.folder)
+        print(
+            f"Inspecting {len(selected)} records. Choose the original Google account for read-only access.",
+            flush=True,
+        )
+        api = Google(readonly=True)
+        try:
+            cal = api.request("/primary", fields="id,labelProperties")
+            if cal["id"] != owner:
+                raise DiagnosticError("Wrong Google account. No events were requested.")
+            palette = {
+                l["id"]: l
+                for l in cal.get("labelProperties", {}).get("eventLabels", [])
+            }
+            path = "/" + quote(owner, safe="") + "/events"
+            for row in selected:
+                inspect_record(api, path, row, by_id, palette, exports)
+        finally:
+            api.session.close()
+        print("Read-only inspection finished. No changes made.")
+    except DiagnosticError as exc:
+        raise SystemExit(str(exc)) from None
+    except (EOFError, KeyboardInterrupt):
+        raise SystemExit("Inspection cancelled.") from None
+    except Exception as exc:
+        raise SystemExit(
+            f"Inspection stopped ({type(exc).__name__}). Check local files and Google access. No raw details printed."
+        ) from None
+
+
 def find_colors():
     if not COLOR_REPORT.exists():
         raise ValueError("Run color-audit first to build color-audit.json.")
@@ -3011,6 +3229,8 @@ def diagnostic_cli():
 
 def main():
     os.umask(0o077)
+    if sys.argv[1:2] == ["color-inspect"]:
+        return inspect_cli()
     if sys.argv[1:2] == ["color-find"]:
         argparse.ArgumentParser(
             description="Search the private local color audit."
@@ -3039,7 +3259,7 @@ def main():
 def migrate():
     p = argparse.ArgumentParser(
         description=__doc__,
-        epilog="For local error counts run python merge.py errors [--unresolved]. For read-only Google checks run python merge.py diagnose --help.",
+        epilog="For local error counts run python merge.py errors [--unresolved]. For read-only Google checks run python merge.py diagnose --help or python merge.py color-inspect --help.",
     )
     p.add_argument(
         "mode",
