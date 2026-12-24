@@ -435,3 +435,9 @@ class ColorTests(unittest.TestCase):
         ]
         self.assertEqual(set(merge.color_inventory(api, "/events")), {"a", "c"})
         self.assertEqual(api.request.call_args.kwargs["pageToken"], "next")
+        for request in api.request.call_args_list:
+            self.assertEqual(
+                request.kwargs["fields"],
+                "nextPageToken,items(id,iCalUID,etag,status,eventType,summary,start,"
+                "eventLabelId,colorId,recurringEventId,originalStartTime,extendedProperties)",
+            )

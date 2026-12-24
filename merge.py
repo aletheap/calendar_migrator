@@ -1701,7 +1701,7 @@ def color_inventory(api, path):
         "maxResults": 2500,
         "showDeleted": "false",
         "singleEvents": "false",
-        "fields": "nextPageToken,items(id,iCalUID,etag,status,eventType,summary,start,eventLabelId,colorId,recurringEventId,originalStartTime,extendedProperties))",
+        "fields": "nextPageToken,items(id,iCalUID,etag,status,eventType,summary,start,eventLabelId,colorId,recurringEventId,originalStartTime,extendedProperties)",
     }
     while True:
         page = api.request(path, **params)
