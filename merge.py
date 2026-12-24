@@ -1696,26 +1696,67 @@ def mapped_rows(rows):
 
 
 def color_inventory(api, path):
+    # A Google event ID identifies a single resource on this calendar. Keep
+    # distinct IDs separate even when they share a UID or migration key.
     items = {}
+    conflicts = set()
+    tokens = set()
+    repeats = 0
+    fields = (
+        "id,iCalUID,etag,status,eventType,summary,start,eventLabelId,colorId,"
+        "recurringEventId,originalStartTime,extendedProperties"
+    )
     params = {
         "maxResults": 2500,
         "showDeleted": "false",
         "singleEvents": "false",
-        "fields": "nextPageToken,items(id,iCalUID,etag,status,eventType,summary,start,eventLabelId,colorId,recurringEventId,originalStartTime,extendedProperties)",
+        "fields": f"nextPageToken,items({fields})",
     }
     while True:
         page = api.request(path, **params)
         for item in page.get("items", []):
-            if item.get("status") == "cancelled":
-                continue
-            if item["id"] in items:
-                raise ValueError(
-                    "Duplicate Google ID during color scan. Run the audit again."
-                )
-            items[item["id"]] = item
-        if not page.get("nextPageToken"):
-            return items
-        params["pageToken"] = page["nextPageToken"]
+            gid = item["id"]
+            if gid in items:
+                repeats += 1
+                if items[gid] != item:
+                    conflicts.add(gid)
+            else:
+                items[gid] = item
+        token = page.get("nextPageToken")
+        if not token:
+            break
+        if token in tokens:
+            raise ValueError(
+                "Google repeated a page token. Cannot verify a complete scan."
+            )
+        tokens.add(token)
+        params["pageToken"] = token
+
+    # Page order does not establish which version is current. Read each
+    # conflicting resource once, including any live/cancelled disagreement.
+    if repeats:
+        print(
+            f"Repeated Google rows: {repeats:,}. Rechecking {len(conflicts):,} IDs with differing details.",
+            flush=True,
+        )
+    missing = 0
+    for gid in sorted(conflicts):
+        try:
+            fresh = api.request(path + "/" + quote(gid, safe=""), fields=fields)
+        except MissingResource:
+            del items[gid]
+            missing += 1
+            continue
+        if fresh.get("id") != gid:
+            raise ValueError(
+                "Google returned a different event ID during color recheck."
+            )
+        items[gid] = fresh
+    if missing:
+        print(f"Unavailable on recheck: {missing:,}. Excluded from color changes.")
+    return {
+        gid: item for gid, item in items.items() if item.get("status") != "cancelled"
+    }
 
 
 def color_scan(rows, primary, excluded, tz, cal, items, *, clear_only=False):

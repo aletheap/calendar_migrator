@@ -441,3 +441,76 @@ class ColorTests(unittest.TestCase):
                 "nextPageToken,items(id,iCalUID,etag,status,eventType,summary,start,"
                 "eventLabelId,colorId,recurringEventId,originalStartTime,extendedProperties)",
             )
+
+    def test_duplicate_rows_within_and_across_pages(self):
+        api = Mock()
+        a = {"id": "a", "iCalUID": "shared"}
+        b = dict(a, id="b")
+        api.request.side_effect = [
+            {"items": [a, dict(a)], "nextPageToken": "p2"},
+            {"items": [dict(a), b]},
+        ]
+        self.assertEqual(merge.color_inventory(api, "/events"), {"a": a, "b": b})
+        self.assertEqual(api.request.call_count, 2)
+
+    def test_conflicting_rows_use_one_direct_read_after_paging(self):
+        api = Mock()
+        old = {"id": "a", "etag": "old", "eventLabelId": "wrong"}
+        fresh = dict(old, etag="current", eventLabelId="right")
+        api.request.side_effect = [
+            {"items": [old], "nextPageToken": "p2"},
+            {"items": [dict(old, etag="other"), old], "nextPageToken": "p3"},
+            {"items": [dict(old, status="cancelled")]},
+            fresh,
+        ]
+        self.assertEqual(merge.color_inventory(api, "/events"), {"a": fresh})
+        self.assertEqual(api.request.call_count, 4)
+        self.assertEqual(api.request.call_args.args, ("/events/a",))
+        self.assertIn("eventLabelId", api.request.call_args.kwargs["fields"])
+
+    def test_conflicting_rows_dropped_only_if_gone_or_cancelled(self):
+        for current in (
+            merge.MissingResource("404"),
+            {"id": "a", "status": "cancelled"},
+        ):
+            api = Mock()
+            api.request.side_effect = [
+                {
+                    "items": [
+                        {"id": "a", "status": "cancelled"},
+                        {"id": "a"},
+                        {"id": "b"},
+                    ]
+                },
+                current,
+            ]
+            self.assertEqual(merge.color_inventory(api, "/events"), {"b": {"id": "b"}})
+
+    def test_inconsistent_refresh_and_pagination_fail_closed(self):
+        api = Mock()
+        api.request.side_effect = [
+            {"items": [{"id": "a"}, {"id": "a", "etag": "changed"}]},
+            {"id": "wrong"},
+        ]
+        with self.assertRaisesRegex(ValueError, "different event ID"):
+            merge.color_inventory(api, "/events")
+        api.request.side_effect = [{"nextPageToken": "cycle"}] * 2
+        with self.assertRaisesRegex(ValueError, "page token"):
+            merge.color_inventory(api, "/events")
+
+    def test_repeated_ids_do_not_duplicate_writes_or_final_counts(self):
+        self.setup_copies()
+        merge.save(merge.COLOR_MAP, self.config)
+        request = self.api.request
+
+        def repeat(path, **kwargs):
+            page = request(path, **kwargs)
+            if path.endswith("/events") and not kwargs.get("body"):
+                page["items"] *= 2
+            return page
+
+        with patch.object(self.api, "request", side_effect=repeat):
+            report = self.command()
+        self.assertEqual(len(report), 4)
+        self.assertEqual(sum("/events/" in path for path, _, _ in self.api.writes), 4)
+        self.assertTrue(all(r["status"] == "correct" for r in report))
