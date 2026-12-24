@@ -950,6 +950,12 @@ def recolor_event(api, path, old, label):
                     "Event identity or cancellation changed during recolor. Inspect "
                     + old["id"]
                 ) from exc
+            if source_key(
+                fresh.get("extendedProperties", {}).get("private", {})
+            ) != source_key(old.get("extendedProperties", {}).get("private", {})):
+                raise RuntimeError(
+                    "Source metadata changed during recolor. Run a fresh audit."
+                ) from exc
             if fresh.get("eventLabelId") == label:
                 return False
             if any(fresh.get(k) != old.get(k) for k in ("eventLabelId", "colorId")):
@@ -1304,6 +1310,8 @@ def merged_labels(cal, rows):
         label = row["label"]
         if label["id"] in by_id:
             old = by_id[label["id"]]
+            if row.get("mapped") and old.get("name") != label["name"]:
+                raise ValueError("Mapped label changed. Run color-audit and color-fix.")
             if old.get("backgroundColor", "").upper() != label["backgroundColor"]:
                 raise ValueError(
                     "Existing migration label has a different color: " + label["name"]
@@ -1312,11 +1320,16 @@ def merged_labels(cal, rows):
         label = dict(label)
         base = label["name"]
         n = 1
+        if row.get("mapped") and label["name"].casefold() in names:
+            raise ValueError(
+                f"Google already uses {label['name']!r}. Choose a unique color name."
+            )
         while label["name"].casefold() in names:
             n += 1
             label["name"] = base[:44] + f" ({n})"
         names.add(label["name"].casefold())
         merged.append(label)
+        by_id[label["id"]] = label
     if len(merged) > 200:
         raise ValueError(
             "Existing and new labels together exceed Google's 200-label limit."
@@ -1501,6 +1514,481 @@ def summarize_writes(target, actions, existing, mode):
     return pending
 
 
+COLOR_MAP = Path("color-map.json")
+COLOR_REPORT = Path("color-audit.json")
+
+
+def unique_keys(items):
+    result = {}
+    for key, value in items:
+        if key in result:
+            raise ValueError(f"Duplicate key in color-map.json: {key!r}")
+        result[key] = value
+    return result
+
+
+def init_colors(rows):
+    import colorsys
+
+    if COLOR_MAP.exists():
+        raise ValueError("Keeping existing color-map.json. Edit it directly.")
+    palette, files, by_hex = {}, {}, {}
+    for row in rows:
+        value = row["label"]["backgroundColor"]
+        if value not in by_hex:
+            h, s, v = colorsys.rgb_to_hsv(*(x / 255 for x in bytes.fromhex(value[1:])))
+            name = next(
+                name
+                for limit, name in [
+                    (15, "Red"),
+                    (42, "Orange"),
+                    (68, "Yellow"),
+                    (158, "Green"),
+                    (180, "Teal"),
+                    (197, "Cyan"),
+                    (248, "Blue"),
+                    (298, "Purple"),
+                    (328, "Magenta"),
+                    (348, "Pink"),
+                    (361, "Red"),
+                ]
+                if h * 360 < limit
+            )
+            if s < 0.12:
+                name = "Gray"
+            elif name in ("Red", "Orange") and v < 0.65:
+                name = "Brown"
+            base = name
+            index = 1
+            while name in palette:
+                index += 1
+                name = f"{base} {index}"
+            by_hex[value] = name
+            palette[name] = value
+        files[row["file"]] = by_hex[value]
+    save(COLOR_MAP, {"colors": palette, "files": files})
+    print(
+        f"Created color-map.json with {len(palette)} suggested names for {len(files)} files. Review before use. No Google connection."
+    )
+
+
+def mapped_rows(rows):
+    # Project display choices only AFTER computing the original plan fingerprint.
+    if not COLOR_MAP.exists():
+        return rows
+    config = json.loads(COLOR_MAP.read_text("utf8"), object_pairs_hook=unique_keys)
+    if (
+        not isinstance(config, dict)
+        or set(config) - {"colors", "files"}
+        or not isinstance(config.get("colors"), dict)
+        or not isinstance(config.get("files"), dict)
+    ):
+        raise ValueError("Expected colors and files objects in color-map.json.")
+    files = config["files"]
+    labels = {}
+    folded = set()
+    for name, value in config["colors"].items():
+        if (
+            not name
+            or name.strip() != name
+            or not name.isprintable()
+            or len(name) > 50
+            or name.casefold() in folded
+        ):
+            raise ValueError(f"Invalid or duplicate color name: {name!r}")
+        if not isinstance(value, str) or not HEX.fullmatch(value):
+            raise ValueError(f"Expected #RRGGBB for {name!r}")
+        folded.add(name.casefold())
+        labels[name] = {
+            "id": str(
+                uuid.uuid5(uuid.NAMESPACE_URL, "calendar-migrator/color/" + name)
+            ),
+            "name": name,
+            "backgroundColor": value.upper(),
+        }
+    for key, name in files.items():
+        if not isinstance(name, str) or name not in labels:
+            raise ValueError(f"Unknown color for {key!r} in color-map.json.")
+    unknown = set(files) - {r["file"] for r in rows}
+    if unknown:
+        raise ValueError(
+            f"Unknown source filename in color-map.json: {sorted(unknown)[0]!r}"
+        )
+    result = []
+    for row in rows:
+        if row["file"] not in files:
+            result.append(row)
+            continue
+        label = labels[files[row["file"]]]
+        events = [dict(e, eventLabelId=label["id"]) for e in row["events"]]
+        result.append(dict(row, events=events, label=label, mapped=True))
+    return result
+
+
+def color_inventory(api, path):
+    items = {}
+    params = {
+        "maxResults": 2500,
+        "showDeleted": "false",
+        "singleEvents": "false",
+        "fields": "nextPageToken,items(id,iCalUID,etag,status,eventType,summary,start,eventLabelId,colorId,recurringEventId,originalStartTime,extendedProperties))",
+    }
+    while True:
+        page = api.request(path, **params)
+        for item in page.get("items", []):
+            if item.get("status") == "cancelled":
+                continue
+            if item["id"] in items:
+                raise ValueError(
+                    "Duplicate Google ID during color scan. Run the audit again."
+                )
+            items[item["id"]] = item
+        if not page.get("nextPageToken"):
+            return items
+        params["pageToken"] = page["nextPageToken"]
+
+
+def color_scan(rows, primary, excluded, tz, cal, items):
+    # Match each Google record independently of the label it currently has.
+    copies = {}
+    native = defaultdict(list)
+    labels = {r["label"]["id"]: r["label"] for r in rows}
+    mapped = {r["label"]["id"] for r in rows if r.get("mapped")}
+    remote = {
+        label["id"]: label
+        for label in cal.get("labelProperties", {}).get("eventLabels", [])
+    }
+    sources_by_uid = defaultdict(set)
+    inactive = set(excluded)
+    zone = ZoneInfo(tz)
+    for row in rows:
+        for event in row["events"]:
+            key = source_key(event["extendedProperties"]["private"])
+            sources_by_uid[key[1]].add(row["file"])
+            if empty_series(event, zone):
+                inactive.add(event["id"])
+            if row["file"] == primary:
+                native[key[1:]].append(event)
+            else:
+                copies[event["id"]] = event
+
+    candidates = {}
+    repeats = Counter()
+    for gid, item in items.items():
+        event = copies.get(inventory_key(item))
+        matches = (
+            native.get((digest(item["iCalUID"]), occurrence(item)), [])
+            if item.get("iCalUID")
+            else []
+        )
+        if event or matches:
+            candidates[gid] = ([event] if event else []) + matches
+            repeats.update(e["id"] for e in candidates[gid])
+
+    result = {}
+    for gid, item in items.items():
+        choices = candidates.get(gid, [])
+        inherited = False
+        # Detached Google exceptions can belong to an imported master even
+        # when they aren't standalone records in the source export.
+        parent = item.get("recurringEventId")
+        if not choices and parent:
+            choices = candidates.get(parent, [])
+            inherited = True
+        expected = choices[0] if len(choices) == 1 else None
+        record = expected["id"] if expected else None
+        private = item.get("extendedProperties", {}).get("private", {})
+        old = item.get("eventLabelId")
+        entry = {
+            "google_id": gid,
+            "summary": item.get("summary", ""),
+            "start": item.get("start"),
+            "current": remote.get(old),
+            "eventLabelId": old,
+            "colorId": item.get("colorId"),
+            "record": record,
+            "source": None,
+            "expected": None,
+        }
+        result[gid] = entry
+        if expected:
+            provenance = expected["extendedProperties"]["private"]
+            entry["source"] = provenance["appleSource"]
+            other_sources = sources_by_uid[provenance["sourceUIDHash"]] - {
+                entry["source"]
+            }
+            if other_sources:
+                entry["other_files_with_same_uid"] = sorted(other_sources)
+            entry["expected"] = labels[expected["eventLabelId"]]
+            entry["match"] = (
+                "series"
+                if inherited
+                else ("import ID" if record in copies else "primary UID and occurrence")
+            )
+        if item.get("eventType", "default") != "default":
+            reason = "protected event type"
+        elif not choices:
+            reason = "unknown source"
+        elif not expected or repeats[record] != 1:
+            reason = "ambiguous match"
+        elif record in inactive:
+            reason = "excluded"
+        elif inherited and (
+            items[parent].get("eventType", "default") != "default"
+            or item.get("iCalUID") != items[parent].get("iCalUID")
+        ):
+            reason = "unverified series"
+        elif record in copies and source_key(
+            items[parent if inherited else gid]
+            .get("extendedProperties", {})
+            .get("private", {})
+        ) != source_key(provenance):
+            reason = "conflicting source metadata"
+        elif any(k in private and private[k] != v for k, v in provenance.items()):
+            reason = "conflicting source metadata"
+        elif old != entry["expected"]["id"]:
+            reason = "recolor"
+        elif not label_matches(
+            remote.get(old), entry["expected"], row_name_required=old in mapped
+        ):
+            reason = "repair label"
+        else:
+            reason = "correct"
+        entry["status"] = reason
+    return result
+
+
+def label_matches(actual, expected, *, row_name_required):
+    return bool(
+        actual
+        and actual.get("backgroundColor", "").upper() == expected["backgroundColor"]
+        and (not row_name_required or actual.get("name") == expected["name"])
+    )
+
+
+def color_report(results):
+    save(COLOR_REPORT, list(results.values()))
+    stats = Counter(entry["status"] for entry in results.values())
+    print(
+        f"Scanned {len(results):,} live Google records, including series masters and exceptions."
+    )
+    for status_name, count in sorted(stats.items()):
+        print(f"{count:7,}  {status_name}")
+    print("Private details in color-audit.json. Includes event titles and dates.")
+    return stats["recolor"] + stats["repair label"]
+
+
+def repair_labels(cal, rows, results):
+    old = cal.get("labelProperties", {}).get("eventLabels", [])
+    by_id = {label["id"]: label for label in old}
+    needed = {
+        r["expected"]["id"]
+        for r in results.values()
+        if r["status"] in ("recolor", "repair label")
+    }
+    protected = {
+        r["eventLabelId"]
+        for r in results.values()
+        if r["status"] not in ("correct", "recolor", "repair label")
+    }
+    changed = set()
+    for row in rows:
+        label = row["label"]
+        key = label["id"]
+        if key not in needed or key in changed:
+            continue
+        previous = by_id.get(key)
+        if label_matches(previous, label, row_name_required=row.get("mapped", False)):
+            continue
+        if key in protected:
+            raise ValueError(
+                "A label definition would affect protected events. Choose another name in color-map.json."
+            )
+        if any(
+            other["id"] != key
+            and other.get("name", "").casefold() == label["name"].casefold()
+            for other in old
+        ) and row.get("mapped"):
+            raise ValueError(
+                f"Name already in use on Google. Choose another name for {label['name']!r}."
+            )
+        if previous:
+            by_id[key] = dict(previous, backgroundColor=label["backgroundColor"])
+            if row.get("mapped"):
+                by_id[key]["name"] = label["name"]
+        changed.add(key)
+    base = dict(cal, labelProperties={"eventLabels": list(by_id.values())})
+    return merged_labels(base, [r for r in rows if r["label"]["id"] in needed])
+
+
+def run_colors(api, rows, saved, excluded, args):
+    cal = api.request("/primary")
+    if cal["id"] != saved["id"]:
+        raise ValueError("Wrong destination account. No events requested.")
+    path = "/" + quote(cal["id"], safe="")
+    events_path = path + "/events"
+    items = color_inventory(api, events_path)
+    results = color_scan(rows, args.primary_source, excluded, args.tz, cal, items)
+    changes = Counter(
+        r["source"]
+        for r in results.values()
+        if r["status"] in ("recolor", "repair label")
+    )
+    for row in rows:
+        label = row["label"]
+        print(
+            f"{row['file']!r} -> {label['name']!r} {label['backgroundColor']} ({changes[row['file']]:,} changes)"
+        )
+    count = color_report(results)
+    if args.mode == "color-audit" or not count:
+        print("No Google changes made.")
+        return
+    labels = repair_labels(cal, rows, results)
+    prior = cal.get("labelProperties", {}).get("eventLabels", [])
+    print(
+        f"Primary calendar {cal['id']}. {count:,} records need color changes. Review color-audit.json first."
+    )
+    if input("Type RECOLOR to apply these changes: ").strip() != "RECOLOR":
+        print("Cancelled. No Google changes made.")
+        return
+    save(
+        Path("color-before-" + uuid.uuid4().hex + ".json"),
+        {"labels": prior, "events": list(results.values())},
+    )
+    if labels != prior:
+        if not cal.get("etag"):
+            raise ValueError("Missing calendar ETag. No changes made.")
+        api.request(
+            path,
+            body={"labelProperties": {"eventLabels": labels}},
+            method="PATCH",
+            etag=cal["etag"],
+        )
+        cal = api.request(path)
+        current = {
+            l["id"]: l for l in cal.get("labelProperties", {}).get("eventLabels", [])
+        }
+        if any(
+            not label_matches(current.get(l["id"]), l, row_name_required=True)
+            for l in labels
+            if l not in prior
+        ):
+            raise RuntimeError(
+                "Could not verify label definitions. Run color-audit before retrying."
+            )
+    # Always use actual Google IDs, including for imported meetings. No insert path.
+    pending = [
+        dict(id=gid, eventLabelId=r["expected"]["id"])
+        for gid, r in results.items()
+        if r["status"] == "recolor"
+    ]
+    pending.sort(key=lambda e: bool(items[e["id"]].get("recurringEventId")))
+    actions = {e["id"]: ("recolor", e["id"]) for e in pending}
+    failures = {}
+    if pending:
+        progress = Progress(len(pending))
+        progress.show(0, 0)
+        done = 0
+
+        def complete(event, future):
+            nonlocal done
+            try:
+                future.result()
+            except SystemFailure:
+                raise
+            except (RuntimeError, ValueError) as exc:
+                failures[event["id"]] = str(exc)[:500]
+            done += 1
+            progress.show(done, len(failures))
+
+        write_pending(api, events_path, items, actions, pending, args.threads, complete)
+    print("Checking every live record again...")
+    cal = api.request(path)
+    final = color_scan(
+        rows,
+        args.primary_source,
+        excluded,
+        args.tz,
+        cal,
+        color_inventory(api, events_path),
+    )
+    for gid, reason in failures.items():
+        if gid in final:
+            final[gid]["write_error"] = reason
+    remaining = color_report(final)
+    lost = sum(
+        r["status"] in ("correct", "recolor", "repair label")
+        and final.get(gid, {}).get("status")
+        not in ("correct", "recolor", "repair label")
+        for gid, r in results.items()
+    )
+    if remaining or lost:
+        raise CompletedWithFailures(
+            f"Color verification incomplete. {remaining} mismatches and {lost} records no longer verifiable. See color-audit.json."
+        )
+    print("All matched, eligible records have the expected colors.")
+
+
+def find_colors():
+    if not COLOR_REPORT.exists():
+        raise ValueError("Run color-audit first to build color-audit.json.")
+    query = (
+        input("Search private audit by event title (local only): ").strip().casefold()
+    )
+    if not query:
+        return
+
+    def description(label):
+        if not label:
+            return "no custom label"
+        return f"{label.get('name', '')!r} {label.get('backgroundColor', '')!r}"
+
+    matches = 0
+    for row in json.loads(COLOR_REPORT.read_bytes()):
+        if query not in row["summary"].casefold():
+            continue
+        matches += 1
+        start = row["start"] or {}
+        print(f"{row['summary']!r} {start.get('dateTime', start.get('date'))!r}")
+        print(f"  Source {row['source']!r} ({row.get('match', 'no unique match')})")
+        print(
+            f"  Current {description(row['current'])} · Expected {description(row['expected']) if row['expected'] else 'unknown'} · {row['status']}"
+        )
+        if row.get("other_files_with_same_uid"):
+            print(
+                f"  Also exported with the same UID in {row['other_files_with_same_uid']!r}"
+            )
+    print(f"{matches} matching records in the last local audit.")
+
+
+def color_command(args):
+    rows, _, problems = plan(args.folder, args.tz, persist=False)
+    if problems:
+        raise ValueError("Resolve export problems with preview first.")
+    if args.mode == "color-init":
+        init_colors(rows)
+        return
+    saved = json.loads(STATE.read_bytes())
+    fingerprint, reviewed = plan_identity(
+        rows, args.tz, args.primary_source, args.skip_reviewed
+    )
+    if saved.get("plan") != fingerprint:
+        raise ValueError(
+            "Use the original exports, colors.json, time zone, source selection and reviewed flags."
+        )
+    excluded = {r["record"] for r in reviewed or []} | set(
+        saved.get("additional_exclusions", {})
+    )
+    rows = mapped_rows(rows)
+    print("Choose the original Google account in the browser.")
+    api = Google(readonly=args.mode == "color-audit")
+    api.cooldowns = args.cooldowns
+    try:
+        run_colors(api, rows, saved, excluded, args)
+    finally:
+        api.session.close()
+
+
 def plan_identity(rows, tz, primary_source, skip_reviewed):
     if primary_source is not None and primary_source not in {r["file"] for r in rows}:
         raise ValueError("--primary-source must match an export filename exactly.")
@@ -1578,7 +2066,7 @@ def upload(
         raise ValueError("No destination to verify")
     path = "/" + quote(calendar_id, safe="")
     events_path = path + "/events"
-    rows, skipped = eligible_rows(rows, tz, reviewed, approved)
+    rows, skipped = eligible_rows(mapped_rows(rows), tz, reviewed, approved)
     print(f"{EMPTY_SERIES}: {skipped}")
     existing = inventory(api, events_path)
     print(f"Primary calendar: {cal.get('summary', '')} ({calendar_id})")
@@ -2270,7 +2758,7 @@ def diagnose(args):
         saved.get("additional_exclusions", {})
     )
     selected = {}
-    for row in rows:
+    for row in mapped_rows(rows):
         for event in row["events"]:
             eid = event["id"]
             if eid not in failures or eid in excluded:
@@ -2387,6 +2875,11 @@ def diagnostic_cli():
 
 def main():
     os.umask(0o077)
+    if sys.argv[1:2] == ["color-find"]:
+        argparse.ArgumentParser(
+            description="Search the private local color audit."
+        ).parse_args(sys.argv[2:])
+        return find_colors()
     if sys.argv[1:2] == ["diagnose"]:
         return diagnostic_cli()
     if sys.argv[1:2] == ["errors"]:
@@ -2414,7 +2907,16 @@ def migrate():
     )
     p.add_argument(
         "mode",
-        choices=["preview", "audit", "sample", "apply", "verify"],
+        choices=[
+            "preview",
+            "audit",
+            "sample",
+            "apply",
+            "verify",
+            "color-init",
+            "color-audit",
+            "color-fix",
+        ],
         nargs="?",
         default="preview",
     )
@@ -2474,8 +2976,14 @@ def migrate():
         p.error("--cooldowns must be nonnegative")
     if args.review_new and (args.mode != "apply" or not args.skip_reviewed):
         p.error("--review-new requires apply --skip-reviewed")
+    if args.mode.startswith("color-"):
+        if args.mode != "color-init" and not (
+            args.primary_source or args.primary_not_exported
+        ):
+            p.error("Use your original --primary-source or --primary-not-exported.")
+        return color_command(args)
     rows, notes, problems = plan(args.folder, args.tz)
-    preview_rows, skipped = eligible_rows(rows, args.tz)
+    preview_rows, skipped = eligible_rows(mapped_rows(rows), args.tz)
     if skipped:
         notes["Empty recurring series omitted from preview"] = skipped
     preview(preview_rows, notes, problems, args.tz)

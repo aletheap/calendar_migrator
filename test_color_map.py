@@ -1,0 +1,256 @@
+"""Offline integration tests for mapping, calendar inventory and conditional color repair."""
+
+import io
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import merge
+from test_merge import Fake, TZ, a, b
+
+
+class ColorFake(Fake):
+    def request(self, path="", **kwargs):
+        return super().request(
+            path.replace("%40tavicalendar.invalid", "@tavicalendar.invalid"), **kwargs
+        )
+
+
+class ColorTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(tmp.name)
+        Path("a.ics").write_text(a)
+        Path("b.ics").write_text(b)
+        self.rows, _, errors = merge.plan(Path("."), TZ)
+        self.assertFalse(errors)
+        self.api = ColorFake()
+        self.api.session = Mock()
+        self.args = SimpleNamespace(
+            mode="color-fix",
+            folder=Path("."),
+            primary_source=None,
+            tz=TZ,
+            threads=3,
+            cooldowns=0,
+            skip_reviewed=False,
+        )
+        self.config = {
+            "colors": {"Orange": "#ff7537"},
+            "files": {"a.ics": "Orange", "b.ics": "Orange"},
+        }
+        self.saved = {
+            "id": self.api.cal["id"],
+            "plan": merge.plan_identity(self.rows, TZ, None, False)[0],
+        }
+        merge.save(merge.STATE, self.saved)
+
+    def setup_copies(self):
+        with patch("merge.time.sleep"):
+            merge.upload(self.api, self.rows, TZ, None, "apply", include_owner=True)
+        for e in self.api.events.values():
+            e["etag"] = "event-etag"
+        self.api.writes.clear()
+
+    def command(self, mode="color-fix", confirm="RECOLOR"):
+        self.args.mode = mode
+        with (
+            patch("merge.Google", return_value=self.api) as google,
+            patch("builtins.input", return_value=confirm),
+            patch("merge.sys.stdout", new_callable=io.StringIO),
+        ):
+            merge.color_command(self.args)
+        google.assert_called_once_with(readonly=mode == "color-audit")
+        return merge.json.loads(merge.COLOR_REPORT.read_text())
+
+    def test_shared_color_and_defaults(self):
+        self.assertIs(merge.mapped_rows(self.rows), self.rows)
+        self.config["files"].pop("b.ics")
+        merge.save(merge.COLOR_MAP, self.config)
+        mapped = merge.mapped_rows(self.rows)
+        self.assertEqual(mapped[0]["label"]["backgroundColor"], "#FF7537")
+        self.assertEqual(mapped[1], self.rows[1])
+        self.assertEqual(
+            merge.plan_identity(self.rows, TZ, None, False)[0], self.saved["plan"]
+        )
+        with patch("merge.time.sleep"):
+            merge.upload(self.api, self.rows, TZ, None, "apply", include_owner=True)
+        self.assertEqual(
+            {e["eventLabelId"] for e in self.api.events.values()},
+            {r["label"]["id"] for r in mapped},
+        )
+
+    def test_creator_validates(self):
+        merge.init_colors(self.rows)
+        self.assertEqual(
+            [r["label"]["backgroundColor"] for r in merge.mapped_rows(self.rows)],
+            [r["label"]["backgroundColor"] for r in self.rows],
+        )
+        with self.assertRaises(ValueError):
+            merge.init_colors(self.rows)
+        for bad in [
+            {"colors": {}, "files": {"a.ics": "Blue"}},
+            {"colors": {"Blue": "bad"}, "files": {}},
+            {"colors": {"Blue": "#001122"}, "files": {"x.ics": "Blue"}},
+            {"colors": {"Blue": "#001122", "blue": "#002222"}, "files": {}},
+        ]:
+            merge.save(merge.COLOR_MAP, bad)
+            with self.assertRaises(ValueError):
+                merge.mapped_rows(self.rows)
+        merge.COLOR_MAP.write_text('{"colors":{},"files":{},"files":{}}')
+        with self.assertRaises(ValueError):
+            merge.mapped_rows(self.rows)
+
+    def test_repair_meetings_copies_and_changed_hex_idempotent(self):
+        self.setup_copies()
+        prior_state = merge.STATE.read_bytes()
+        prior_colors = merge.COLORS.read_bytes()
+        merge.save(merge.COLOR_MAP, self.config)
+        self.api.events["unrelated"] = {"id": "unrelated", "summary": "private title"}
+        report = self.command("color-audit")
+        self.assertEqual(len(report), 5)
+        self.assertEqual(sum(e["status"] == "recolor" for e in report), 4)
+        self.command(confirm="")
+        self.assertFalse(self.api.writes)
+        report = self.command()
+        self.assertEqual(sum(e["status"] == "correct" for e in report), 4)
+        self.assertEqual(report[-1]["status"], "unknown source")
+        self.assertEqual(len(self.api.writes), 5)
+        self.assertTrue(all(method == "PATCH" for _, method, _ in self.api.writes))
+        self.assertEqual(len(list(Path(".").glob("color-before-*.json"))), 1)
+        self.assertEqual(
+            len({e["eventLabelId"] for e in report if e["status"] == "correct"}), 1
+        )
+        self.assertEqual(merge.STATE.read_bytes(), prior_state)
+        self.assertEqual(merge.COLORS.read_bytes(), prior_colors)
+        self.api.writes.clear()
+        self.command()
+        merge.upload(self.api, self.rows, TZ, None, "verify")
+        self.assertFalse(self.api.writes)
+        self.config["colors"]["Orange"] = "#FF8811"
+        merge.save(merge.COLOR_MAP, self.config)
+        report = self.command()
+        self.assertEqual(len(self.api.writes), 1)
+        self.assertEqual(report[0]["current"]["backgroundColor"], "#FF8811")
+        self.api.events["unrelated"]["eventLabelId"] = report[0]["eventLabelId"]
+        self.config["colors"]["Orange"] = "#FF9900"
+        merge.save(merge.COLOR_MAP, self.config)
+        with self.assertRaisesRegex(ValueError, "protected"):
+            self.command()
+
+    def test_native_and_exceptions(self):
+        self.args.primary_source = "a.ics"
+        self.saved["plan"] = merge.plan_identity(self.rows, TZ, "a.ics", False)[0]
+        merge.save(merge.STATE, self.saved)
+        for i in range(3):
+            item = {"id": str(i), "iCalUID": "one", "etag": "event-etag"}
+            if i:
+                item.update(
+                    recurringEventId="0",
+                    originalStartTime={"dateTime": f"2026-11-0{i + 1}T02:00:00Z"},
+                )
+            self.api.events[str(i)] = item
+        merge.save(merge.COLOR_MAP, self.config)
+        report = self.command()
+        self.assertEqual(
+            [r["match"] for r in report],
+            ["primary UID and occurrence", "primary UID and occurrence", "series"],
+        )
+        self.assertEqual([r["status"] for r in report], ["correct"] * 3)
+        self.api.events["extra"] = dict(self.api.events["0"], id="extra")
+        self.assertEqual(
+            [r["status"] for r in self.command("color-audit")],
+            ["ambiguous match", "correct", "ambiguous match", "ambiguous match"],
+        )
+
+    def test_protection_and_unmapped_repair(self):
+        self.setup_copies()
+        first, second, third, fourth = self.api.events.values()
+        first["eventType"] = "fromGmail"
+        second["extendedProperties"] = {}
+        fourth["eventLabelId"] = "bad"
+        excluded = {merge.inventory_key(third)}
+        with patch("builtins.input", return_value="RECOLOR"):
+            merge.run_colors(self.api, self.rows, self.saved, excluded, self.args)
+        report = merge.json.loads(merge.COLOR_REPORT.read_text())
+        self.assertCountEqual(
+            [r["status"] for r in report],
+            [
+                "protected event type",
+                "conflicting source metadata",
+                "excluded",
+                "correct",
+            ],
+        )
+        self.assertEqual(len(self.api.writes), 1)
+        self.assertEqual(
+            self.api.writes[0][2], {"eventLabelId": self.rows[1]["label"]["id"]}
+        )
+
+    def test_account_and_plan_guard(self):
+        self.api.cal["id"] = "wrong"
+        with self.assertRaisesRegex(ValueError, "Wrong destination"):
+            self.command()
+        self.args.tz = "UTC"
+        with patch("merge.Google") as google, self.assertRaises(ValueError):
+            self.command()
+        google.assert_not_called()
+        self.assertFalse(self.api.writes)
+
+    def test_local_search_shows_source_and_overlap(self):
+        self.setup_copies()
+        merge.save(merge.COLOR_MAP, self.config)
+        self.command("color-audit")
+        with (
+            patch("builtins.input", return_value="dINner"),
+            patch("merge.sys.stdout", new_callable=io.StringIO) as out,
+            patch("merge.Google") as google,
+        ):
+            merge.find_colors()
+        google.assert_not_called()
+        self.assertIn("a.ics", out.getvalue())
+        self.assertIn("b.ics", out.getvalue())
+        self.assertIn("Orange", out.getvalue())
+        self.assertNotIn("Trip", out.getvalue())
+
+    def test_individual_failure_verified_and_retried(self):
+        self.setup_copies()
+        merge.save(merge.COLOR_MAP, self.config)
+        first = next(iter(self.api.events))
+        request = self.api.request
+
+        def one_failure(path, **kwargs):
+            if kwargs.get("method") == "PATCH" and merge.unquote(path).endswith(
+                "/" + first
+            ):
+                raise RuntimeError("blocked")
+            return request(path, **kwargs)
+
+        with (
+            patch.object(self.api, "request", side_effect=one_failure),
+            self.assertRaises(merge.CompletedWithFailures),
+        ):
+            self.command()
+        report = merge.json.loads(merge.COLOR_REPORT.read_text())
+        self.assertEqual(sum(r["status"] == "correct" for r in report), 3)
+        self.assertEqual(report[0]["write_error"], "blocked")
+        self.api.writes.clear()
+        self.command()
+        self.assertEqual(len(self.api.writes), 1)
+
+    def test_pagination(self):
+        api = Mock()
+        api.request.side_effect = [
+            {
+                "items": [{"id": "a"}, {"id": "b", "status": "cancelled"}],
+                "nextPageToken": "next",
+            },
+            {"items": [{"id": "c"}]},
+        ]
+        self.assertEqual(set(merge.color_inventory(api, "/events")), {"a", "c"})
+        self.assertEqual(api.request.call_args.kwargs["pageToken"], "next")

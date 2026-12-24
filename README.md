@@ -1,6 +1,6 @@
 # Calendar Migrator
 
-This Python tool merges Mac Calendar exports into the **existing primary Google calendar** of the account that signs in. Sources may be iCloud or Google calendars. Every source gets a named Google event label with its exported RGB color. Existing primary events from the identified primary export are recolored in place, not copied. Other existing events and labels are preserved. Nothing is deleted. Keep backups of all calendars, especially the destination, before starting.
+This Python tool merges Mac Calendar exports into the **existing primary Google calendar** of the account that signs in. Sources may be iCloud or Google calendars. By default each source gets a named Google event label with its exported RGB color. An optional [color map](#change-colors-after-a-migration) lets multiple files share a named color. Existing primary events from the identified primary export are recolored in place, not copied. Other existing events and labels are preserved. Nothing is deleted. Keep backups of all calendars, especially the destination, before starting.
 
 ## 1. Set up locally
 
@@ -101,6 +101,57 @@ Use `--primary-not-exported` instead in both commands if appropriate. Apply fill
 **Switching from an older version that created a secondary calendar**
 
 Start in a fresh directory. Copy your exports and (if applicable) colors.json and credentials.json. Do NOT copy destination.json from a previous secondary-calendar import. If you already imported a secondary calendar, it is not automatically removed or modified.
+
+## Change colors after a migration
+
+Keep the original exports, filenames, `colors.json`, review decisions and `destination.json` intact. The optional `color-map.json` applies after the original migration plan is checked. Without a map, the importer keeps its original behavior.
+
+### 1. Generate a starter map offline
+
+```sh
+python merge.py color-init --tz America/Los_Angeles
+```
+
+This creates `color-map.json` once, with one entry per export. Names are suggestions based on hue. Identical hex values share a name. Edit the names, hex codes and filename assignments locally. For example, two files can share Orange even if one export used a different color.
+
+```json
+{
+  "colors": {
+    "Orange": "#FF7537",
+    "Purple": "#CB30E0"
+  },
+  "files": {
+    "Personal.ics": "Orange",
+    "Travel.ics": "Orange",
+    "Community.ics": "Purple"
+  }
+}
+```
+
+Use exact filenames and unique names of 1–50 characters. The file assignment wins over the original color. Delete a file's entry to keep its original mapping. There are no per-event settings. If a different Google label already uses the requested name, choose a distinct name. Existing unused labels remain available in Google. A renamed color creates a new label. Changing the hex for a shared name changes all its mapped files together.
+
+### 2. Scan and investigate
+
+Substitute your original primary export and time zone. Omit `--skip-reviewed` if you did not use it. Use `--primary-not-exported` if appropriate.
+
+```sh
+python merge.py color-audit --tz America/Los_Angeles --primary-source 'Personal.ics' --skip-reviewed
+python merge.py color-find
+```
+
+The audit requests read-only access to the original account. It reads the entire live primary calendar across all pages and dates, including records outside the migration plan. Recurring series are checked through the master and returned exceptions. Ordinary repeats inherit their series label. The audit checks Google label IDs and their RGB definitions, plus names for mapped labels. It cannot determine how a phone renders colors.
+
+The private local `color-audit.json` includes titles, starts, Google IDs, source evidence, current and expected labels, and status. Keep it private. The optional `color-find` command searches that snapshot by title offline. It also shows other files with the same source UID. A label name or a similar title alone never establishes the source. If the export itself puts the appointment in an unexpected file, investigate before repairing. A file mapping applies to all eligible records from that file.
+
+### 3. Repair and verify
+
+```sh
+python merge.py color-fix --tz America/Los_Angeles --primary-source 'Personal.ics' --skip-reviewed
+```
+
+This scans again and prompts for `RECOLOR` before writing. A new map with new labels can require a write for every mapped event even if its RGB already matches. The command saves a private `color-before-*.json` snapshot before writes. This is a reference, with no automatic rollback. It updates label definitions and patches only event labels, without creating events or sending guest updates. It checks all live records again, replacing the audit report. Rerun after interruption to work on remaining mismatches. Use `--threads` to adjust concurrent event writes.
+
+Unknown or ambiguous sources, conflicting metadata, exclusions and special Google event types such as Gmail events are reported separately and left alone. The tool refuses to change a shared label definition when that would affect protected or unmatched records. A successful repair covers eligible matches only. Use the ordinary `verify` command separately to check for missing planned records. Preview, import, verification and diagnosis also use the map, so keep it alongside the migration state. Use `color-fix` for an existing import instead of rerunning `apply`.
 
 ## Limits and recovery
 
