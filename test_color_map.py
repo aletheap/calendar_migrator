@@ -1,5 +1,6 @@
 """Offline integration tests for mapping, calendar inventory and conditional color repair."""
 
+import copy
 import io
 import os
 import tempfile
@@ -14,9 +15,14 @@ from test_merge import Fake, TZ, a, b
 
 class ColorFake(Fake):
     def request(self, path="", **kwargs):
-        return super().request(
+        result = super().request(
             path.replace("%40tavicalendar.invalid", "@tavicalendar.invalid"), **kwargs
         )
+
+        if kwargs.get("body") == {"eventLabelId": ""}:
+            result.pop("eventLabelId", None)
+            result.pop("colorId", None)
+        return result
 
 
 class ColorTests(unittest.TestCase):
@@ -33,6 +39,7 @@ class ColorTests(unittest.TestCase):
         self.api.session = Mock()
         self.args = SimpleNamespace(
             mode="color-fix",
+            clear_only=False,
             folder=Path("."),
             primary_source=None,
             tz=TZ,
@@ -143,6 +150,121 @@ class ColorTests(unittest.TestCase):
             ):
                 merge.main()
             self.assertIn("--tz is required", err.getvalue())
+
+    def test_clear_only_ignores_other_color_changes(self):
+        self.setup_copies()
+        before = copy.deepcopy(self.api.events)
+        palette = copy.deepcopy(self.api.cal)
+        self.config["files"]["a.ics"] = None
+        merge.save(merge.COLOR_MAP, self.config)
+        self.args.clear_only = True
+        audit = self.command("color-audit")
+        self.assertCountEqual(
+            [e["status"] for e in audit],
+            ["clear color"] * 2 + ["outside clear-only selection"] * 2,
+        )
+        self.command(confirm="")
+        self.assertFalse(self.api.writes)
+        final = self.command()
+        self.assertEqual(self.api.cal, palette)
+        self.assertEqual(len(self.api.writes), 2)
+        self.assertTrue(
+            all(
+                method == "PATCH" and body == {"eventLabelId": ""}
+                for _, method, body in self.api.writes
+            )
+        )
+        for e in final:
+            if e["source"] == "a.ics":
+                self.assertEqual(e["status"], "correct")
+                self.assertEqual(e["expected"]["name"], "Calendar default")
+                del before[e["google_id"]]["eventLabelId"]
+        self.assertEqual(self.api.events, before)
+        self.api.writes.clear()
+        self.command()
+        self.assertFalse(self.api.writes)
+        self.args.clear_only = False
+        self.assertEqual(
+            sum(e["status"] == "recolor" for e in self.command("color-audit")), 2
+        )
+
+    def test_clear_and_recolor_together_then_verify(self):
+        self.setup_copies()
+        self.config["files"]["b.ics"] = None
+        merge.save(merge.COLOR_MAP, self.config)
+        for item in self.api.events.values():
+            if item["extendedProperties"]["private"]["appleSource"] == "b.ics":
+                item.pop("eventLabelId")
+                item["colorId"] = "6"
+        report = self.command()
+        self.assertTrue(all(e["status"] == "correct" for e in report))
+        self.assertTrue(
+            all(l["id"] for l in self.api.cal["labelProperties"]["eventLabels"])
+        )
+        self.api.writes.clear()
+        merge.upload(self.api, self.rows, TZ, None, "verify")
+        self.assertFalse(self.api.writes)
+        self.assertFalse(merge.event_color_matches({"colorId": "2"}, ""))
+        self.assertTrue(merge.event_color_matches({"eventLabelId": ""}, ""))
+
+    def test_clear_new_copies_and_meetings_omit_label(self):
+        merge.save(
+            merge.COLOR_MAP, {"colors": {}, "files": {"a.ics": None, "b.ics": None}}
+        )
+        with patch("merge.time.sleep"):
+            merge.upload(self.api, self.rows, TZ, None, "apply", include_owner=True)
+        self.assertEqual(len(self.api.writes), 4)
+        self.assertTrue(
+            all("eventLabelId" not in body for _, _, body in self.api.writes)
+        )
+        self.api.writes.clear()
+        merge.upload(self.api, self.rows, TZ, None, "verify")
+        self.assertTrue(all(e["status"] == "correct" for e in self.command()))
+        self.assertFalse(self.api.writes)
+
+    def test_clear_only_requires_explicit_null(self):
+        self.args.clear_only = True
+        with (
+            patch("merge.Google") as google,
+            self.assertRaisesRegex(ValueError, "null"),
+        ):
+            merge.color_command(self.args)
+        google.assert_not_called()
+        merge.save(merge.COLOR_MAP, {"colors": {}, "files": {"a.ics": "null"}})
+        with self.assertRaisesRegex(ValueError, "Unknown color"):
+            merge.mapped_rows(self.rows)
+
+    def test_primary_default_unchanged_and_protected(self):
+        self.args.primary_source = "a.ics"
+        self.saved["plan"] = merge.plan_identity(self.rows, TZ, "a.ics", False)[0]
+        merge.save(merge.STATE, self.saved)
+        merge.save(merge.COLOR_MAP, {"colors": {}, "files": {"a.ics": None}})
+        self.api.events = {
+            "original": {
+                "id": "original",
+                "iCalUID": "one",
+                "eventLabelId": "old",
+                "etag": "event-etag",
+            },
+            "protected": {
+                "id": "protected",
+                "iCalUID": "one",
+                "recurringEventId": "original",
+                "originalStartTime": {"dateTime": "2026-11-02T02:00:00Z"},
+                "eventType": "fromGmail",
+                "eventLabelId": "old",
+            },
+            "other": {"id": "other", "eventLabelId": "old"},
+        }
+        report = self.command()
+        self.assertEqual(
+            [r["status"] for r in report],
+            ["correct", "protected event type", "unknown source"],
+        )
+        self.assertEqual(len(self.api.writes), 1)
+        self.assertNotIn("eventLabelId", self.api.events["original"])
+        self.assertEqual(self.api.events["other"]["eventLabelId"], "old")
+        self.assertEqual(self.api.events["protected"]["eventLabelId"], "old")
 
     def test_creator_validates(self):
         merge.init_colors(Path("."))

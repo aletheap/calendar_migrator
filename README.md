@@ -123,12 +123,26 @@ This creates `color-map.json` once, with one entry per export. It uses the saved
   "files": {
     "Personal.ics": "Orange",
     "Travel.ics": "Orange",
+    "foo.ics": null,
     "Community.ics": "Purple"
   }
 }
 ```
 
 Use exact filenames and unique names of 1–50 characters. The file assignment wins over the original color. Delete a file's entry to keep its original mapping. There are no per-event settings. If a different Google label already uses the requested name, choose a distinct name. Existing unused labels remain available in Google. A renamed color creates a new label. Changing the hex for a shared name changes all its mapped files together.
+
+### Remove event colors for selected files
+
+Set the filename to JSON `null` without quotes, as shown for `foo.ics`. This removes any event color override on eligible matches from that file, even if someone changed the color after import. Those events follow the destination calendar's default. Future imports from that file also omit the override. Omitting the filename entirely keeps the original source mapping. Shared palette entries and the calendar's own color are left intact.
+
+Use `--clear-only` to ignore other pending color changes. Substitute your original source and flags as described below.
+
+```sh
+python merge.py color-audit --clear-only --tz America/Los_Angeles --primary-source 'Personal.ics' --skip-reviewed
+python merge.py color-fix --clear-only --tz America/Los_Angeles --primary-source 'Personal.ics' --skip-reviewed
+```
+
+Review the **clear color** count before confirming with `RECOLOR`. Without `--clear-only`, these commands process both the null assignments and the other color mappings.
 
 ### 2. Scan and investigate
 
